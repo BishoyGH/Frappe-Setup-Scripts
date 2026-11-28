@@ -555,6 +555,7 @@ menu_opts=(
 	"remove|Remove (drop) a site"
 	"admin-password|Change a site's Administrator password"
 	"default|Set the default site"
+	"config|Bench settings (workers, ports, developer mode, ...)"
 )
 if ((PROD)); then
 	menu_opts+=("https|Set up HTTPS (Let's Encrypt) for a site")
@@ -583,6 +584,7 @@ while true; do
 		remove) ( remove_site ) || warn "Removal did not finish." ;;
 		admin-password) ( change_admin_password ) || warn "The password was not changed." ;;
 		default) ( set_default_site ) || true ;;
+		config) bash "$SCRIPT_DIR/bench-config.sh" "$BENCH" || warn "Bench settings closed with an error." ;;
 		devmode) ( toggle_developer_mode ) || true ;;
 		https) ( setup_https ) || warn "HTTPS setup did not finish." ;;
 	esac

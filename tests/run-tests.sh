@@ -18,6 +18,8 @@ mkdir -p "$HOME"
 . "$ROOT/lib/unattended.sh"
 # shellcheck source=lib/ops.sh
 . "$ROOT/lib/ops.sh"
+# shellcheck source=lib/benchconfig.sh
+. "$ROOT/lib/benchconfig.sh"
 
 PASS=0 FAIL=0 CURRENT=''
 t() { CURRENT=$1; }
@@ -519,6 +521,146 @@ STUB
 	eq 0 "$rc" "interactive: exit status ($out)"
 	grep -qx 'bench --site only.localhost install-app erpnext' "$TMP/bench.log" && ok || bad "interactive install: $(cat "$TMP/bench.log")"
 	rm -rf "$FBENCH"
+fi
+
+# --------------------------------------------------------------------------
+t "bench config: catalog and values"
+eq flag "$(bc_type developer_mode)"
+eq int:1:32 "$(bc_type background_workers)"
+eq bench "$(bc_scope webserver_port)"
+eq any "$(bc_scope maintenance_mode)"
+eq int "$(bc_type my_key 42)" "unknown key, number"
+eq bool "$(bc_type my_key true)" "unknown key, true/false"
+eq text "$(bc_type my_key hello)" "unknown key, text"
+eq 1 "$(bc_to_json developer_mode on)"
+eq 0 "$(bc_to_json developer_mode no)"
+eq true "$(bc_to_json dns_multitenant 1)"
+eq 8 "$(bc_to_json background_workers 08)" "leading zero is not octal"
+eq '"https://erp.example.com"' "$(bc_to_json host_name https://erp.example.com)"
+eq on "$(bc_display developer_mode 1)"
+eq off "$(bc_display serve_default_site false)"
+eq '(hidden)' "$(bc_display db_password s3cret)"
+eq '(not set)' "$(bc_display host_name '')"
+
+t "bench config: validators"
+valid_flag_value off >/dev/null && ok || bad "off is a flag value"
+valid_flag_value maybe >/dev/null && bad "maybe is not a flag value" || ok
+valid_int_range 4 1 32 >/dev/null && ok || bad "4 in 1-32"
+valid_int_range 0 1 32 >/dev/null && bad "0 in 1-32" || ok
+valid_int_range 2x 1 32 >/dev/null && bad "2x is a number" || ok
+valid_redis_url redis://127.0.0.1:13000 >/dev/null && ok || bad "redis url"
+valid_redis_url rediss://user:pw@cache.internal:6380/2 >/dev/null && ok || bad "rediss url with auth and db"
+valid_redis_url http://127.0.0.1:13000 >/dev/null && bad "http is not redis" || ok
+valid_http_url https://erp.example.com >/dev/null && ok || bad "https url"
+valid_http_url http://site1.localhost:8000/ >/dev/null && ok || bad "url with port"
+valid_http_url erp.example.com >/dev/null && bad "no scheme" || ok
+valid_http_url https://erp.example.com/app >/dev/null && bad "url with a path" || ok
+valid_config_key background_workers >/dev/null && ok || bad "config key"
+valid_config_key 'Bad-Key' >/dev/null && bad "Bad-Key accepted" || ok
+
+t "bench config: read, write, effective value, ports"
+CB="$TMP/cfg-bench"; mkdir -p "$CB/apps/frappe" "$CB/sites/s1.localhost"
+printf '{\n "background_workers": 2,\n "webserver_port": 8000,\n "redis_cache": "redis://127.0.0.1:13000",\n "note": "a\\tb"\n}\n' >"$CB/sites/common_site_config.json"
+echo '{"db_name": "x"}' >"$CB/sites/s1.localhost/site_config.json"
+chmod 640 "$CB/sites/s1.localhost/site_config.json"
+eq 2 "$(bc_get "$CB/sites/common_site_config.json" background_workers)"
+eq 'a\tb' "$(bc_get "$CB/sites/common_site_config.json" note)" "tabs are escaped"
+bc_get "$CB/sites/common_site_config.json" nope >/dev/null && bad "missing key found" || ok
+eq "$(printf 'bench\t2')" "$(bc_effective "$CB" background_workers s1.localhost)"
+eq "$(printf 'default\t120')" "$(bc_effective "$CB" http_timeout)"
+eq "$(printf 'default\t')" "$(bc_effective "$CB" host_name)" "no default"
+bc_write "$CB/sites/s1.localhost/site_config.json" developer_mode 1
+eq "$(printf 'site\t1')" "$(bc_effective "$CB" developer_mode s1.localhost)"
+eq x "$(bc_get "$CB/sites/s1.localhost/site_config.json" db_name)" "other keys kept"
+eq 640 "$(stat -c %a "$CB/sites/s1.localhost/site_config.json")" "file mode kept"
+bc_write "$CB/sites/s1.localhost/site_config.json" developer_mode --delete
+bc_get "$CB/sites/s1.localhost/site_config.json" developer_mode >/dev/null && bad "key not deleted" || ok
+eq "8000 13000" "$(bc_bench_ports "$CB" | awk '$2 != "socketio_port" { print $1 }' | tr '\n' ' ' | sed 's/ $//')"
+bc_port_in_use() { return 1; }
+valid_bench_port 8000 "$CB" webserver_port >/dev/null && ok || bad "own port is fine"
+msg=$(valid_bench_port 13000 "$CB" socketio_port) && bad "redis port accepted" || ok
+[[ "$msg" == *redis_cache* ]] && ok || bad "says which setting uses it: $msg"
+valid_bench_port 80 "$CB" webserver_port >/dev/null && bad "port below 1024" || ok
+bc_port_in_use() { return 0; }
+msg=$(valid_bench_port 8123 "$CB" webserver_port) && bad "busy port accepted" || ok
+[[ "$msg" == *listening* ]] && ok || bad "busy port message: $msg"
+unset -f bc_port_in_use
+# shellcheck source=lib/benchconfig.sh
+_FSS_BENCHCONFIG_LOADED='' . "$ROOT/lib/benchconfig.sh"
+
+t "bench-config.sh argument handling"
+fails bash "$ROOT/bench-config.sh" set
+fails bash "$ROOT/bench-config.sh" set developer_mode
+fails bash "$ROOT/bench-config.sh" set Bad-Key=1
+fails bash "$ROOT/bench-config.sh" unset
+fails bash "$ROOT/bench-config.sh" show --bogus
+out=$(bash "$ROOT/bench-config.sh" set webserver_port=8001 --site x 2>&1) && bad "bench-wide key with --site" || ok
+[[ "$out" == *"bench-wide setting"* ]] && ok || bad "explains bench-wide keys: $out"
+out=$(bash "$ROOT/bench-config.sh" --help); [[ "$out" == *background_workers* && "$out" == *--no-restart* ]] && ok || bad "--help lists settings and options"
+
+# End-to-end against a fake bench (normal user only, like install-app above).
+t "bench-config.sh on a fake bench"
+if [[ "$(id -u)" -eq 0 ]]; then
+	echo "SKIP [$CURRENT] run as a normal user to test this (the scripts refuse root)" >&2
+else
+	mkdir -p "$TMP/bin"
+	cat >"$TMP/bin/bench" <<'STUB'
+#!/usr/bin/env bash
+echo "bench $*" >>"$STUB_LOG"
+exit 0
+STUB
+	chmod +x "$TMP/bin/bench"
+	FB2="$TMP/fss-cfg-bench-$$"
+	mkdir -p "$FB2/apps/frappe" "$FB2/sites/one.localhost" "$FB2/sites/two.localhost"
+	printf '{"background_workers": 1, "webserver_port": 8000, "db_password": "hush"}\n' >"$FB2/sites/common_site_config.json"
+	echo '{}' >"$FB2/sites/one.localhost/site_config.json"; echo '{}' >"$FB2/sites/two.localhost/site_config.json"
+	bc() { PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain \
+		bash "$ROOT/bench-config.sh" "$@" </dev/null 2>&1; }
+	CF="$FB2/sites/common_site_config.json"
+
+	out=$(bc show --bench "$FB2" --all); rc=$?
+	eq 0 "$rc" "show: exit status ($out)"
+	[[ "$out" == *"background_workers"*1* && "$out" == *"http_timeout"*"120 (default)"* ]] && ok || bad "show lists values: $out"
+	[[ "$out" == *hush* ]] && bad "show printed a password" || ok
+
+	: >"$TMP/bench.log"
+	out=$(bc set background_workers=3 developer_mode=on webserver_port=18765 my_flag=true --bench "$FB2" --yes); rc=$?
+	eq 0 "$rc" "set: exit status ($out)"
+	eq 3 "$(bc_get "$CF" background_workers)"
+	eq 1 "$(bc_get "$CF" developer_mode)"
+	eq 18765 "$(bc_get "$CF" webserver_port)"
+	eq true "$(bc_get "$CF" my_flag)" "unknown key stored as a boolean"
+	eq hush "$(bc_get "$CF" db_password)" "other keys kept"
+	grep -qx 'bench --site all clear-cache' "$TMP/bench.log" && ok || bad "developer mode clears the cache: $(cat "$TMP/bench.log")"
+	grep -qx 'bench setup procfile' "$TMP/bench.log" && ok || bad "port change regenerates the Procfile"
+	grep -q 'restart' "$TMP/bench.log" && bad "restarted a development bench" || ok
+
+	out=$(bc set background_workers=99 --bench "$FB2" --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"1 to 32"* ]] && ok || bad "out of range value: $out"
+	eq 3 "$(bc_get "$CF" background_workers)" "invalid value not saved"
+	out=$(bc set socketio_port=18765 --bench "$FB2" --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *webserver_port* ]] && ok || bad "port clash: $out"
+
+	: >"$TMP/bench.log"
+	out=$(bc set maintenance_mode=1 --site two.localhost --bench "$FB2" --yes); rc=$?
+	eq 0 "$rc" "site set: exit status ($out)"
+	eq 1 "$(bc_get "$FB2/sites/two.localhost/site_config.json" maintenance_mode)"
+	bc_get "$CF" maintenance_mode >/dev/null && bad "site setting went bench-wide" || ok
+	out=$(bc set maintenance_mode=1 --site nope.localhost --bench "$FB2" --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"No site named"* ]] && ok || bad "unknown site: $out"
+
+	out=$(bc unset my_flag webserver_port --bench "$FB2" --yes); rc=$?
+	eq 0 "$rc" "unset: exit status ($out)"
+	bc_get "$CF" my_flag >/dev/null && bad "my_flag still set" || ok
+	bc_get "$CF" webserver_port >/dev/null && bad "webserver_port still set" || ok
+
+	# Menu (setsid: no terminal, prompts read stdin): background_workers (8), value 4, quit (25), apply (y).
+	: >"$TMP/bench.log"
+	out=$(printf '8\n4\n25\ny\n' | PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain \
+		setsid -w bash "$ROOT/bench-config.sh" "$FB2" 2>&1); rc=$?
+	eq 0 "$rc" "menu: exit status ($out)"
+	eq 4 "$(bc_get "$CF" background_workers)" "menu changed the value"
+	rm -rf "$FB2"
 fi
 
 # --------------------------------------------------------------------------
