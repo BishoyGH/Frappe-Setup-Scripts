@@ -5,6 +5,9 @@
 #   restore   restore a site from a local or offsite backup (also from another server)
 #   rollback  put the bench back to a restore point taken before an update
 #   status    health check: services, workers, sites, scheduler, disk, backups, certificates
+#   verify    check that the newest backups are complete and restore them into a throwaway site
+#   updates   list apps with new upstream commits (and alert the webhook once per new commit)
+#   auto-update  update the bench unattended when apps have new commits (for a maintenance window)
 #   secure    firewall, fail2ban, swap, automatic security updates, MariaDB tuning
 #   domain    add or remove a custom domain on a site (with HTTPS)
 #   ssl       certificate expiry and automatic renewal
@@ -14,6 +17,10 @@
 #   ./ops.sh status  [--quiet] [--notify]      exit code 0 = ok, 1 = warnings, 2 = failures
 #   ./ops.sh restore [--site SITE] [--yes]
 #   ./ops.sh rollback [--yes]
+#   ./ops.sh verify  [--site SITE] [--no-restore] [--notify]   exit code like status
+#   ./ops.sh updates [--notify]    ./ops.sh auto-update [--always]
+#   ./ops.sh schedule [--remove] [--verify-at 'sun 04:30' | --no-verify]
+#                     [--updates none|notify|auto] [--update-at 'sun 03:00']
 # Set BENCH_PATH to pick the bench without a prompt.
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -25,13 +32,13 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$SCRIPT_DIR/lib/ops.sh"
 strict_mode
 
-usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; }
 
 CMD=${1:-}
 [[ $# -gt 0 ]] && shift
 case "$CMD" in
 	-h|--help|help) usage; exit 0 ;;
-	''|backup|schedule|restore|rollback|status|secure|domain|ssl) ;;
+	''|backup|schedule|restore|rollback|status|verify|updates|auto-update|secure|domain|ssl) ;;
 	*) usage; die "Unknown command: $CMD" ;;
 esac
 
@@ -67,11 +74,14 @@ get_db_root_pw() {
 	done
 }
 
+# real_sites: the bench's sites without the throwaway sites of a running backup check
+real_sites() { bench_sites "$BENCH" | grep -vE "^$RESTORE_TEST_PREFIX" || true; }
+
 # pick_site <varname> [prompt] [preset]
 pick_site() {
 	local __var=$1 __prompt=${2:-Which site?} __preset=${3:-} __s
 	local -a sites=()
-	mapfile -t sites < <(bench_sites "$BENCH")
+	mapfile -t sites < <(real_sites)
 	((${#sites[@]})) || { warn "This bench has no sites yet."; return 1; }
 	if [[ -n "$__preset" ]]; then
 		[[ " ${sites[*]} " == *" $__preset "* ]] || die "No site named $__preset in $BENCH."
@@ -106,7 +116,7 @@ cmd_backup() {
 		shift
 	done
 	local -a sites=() failed=()
-	if [[ -n "$only" ]]; then sites=("$only"); else mapfile -t sites < <(bench_sites "$BENCH"); fi
+	if [[ -n "$only" ]]; then sites=("$only"); else mapfile -t sites < <(real_sites); fi
 	((${#sites[@]})) || { warn "No sites to back up."; return 0; }
 	if [[ -z "$OFFSITE_REMOTE" ]]; then offsite=0
 	elif ((offsite)) && ! command -v rclone >/dev/null 2>&1; then
@@ -241,14 +251,115 @@ cron_cmd() {
 		"$SCRIPT_DIR" "$BENCH" "$BACKUP_DIR/.lock-${sub%% *}" "$sub" "$log"
 }
 
+# schedule_verify <at> <off>: weekly backup check with a test restore
+schedule_verify() {
+	local at=$1 off=$2 sched cur
+	cur=$(cron_get "verify:$BENCH")
+	if ((off)); then cron_remove "verify:$BENCH"; [[ -n "$cur" ]] && info "Removed the weekly backup check."; return 0; fi
+	if [[ -z "$at" ]]; then
+		ask_yes_no "Check every week that the newest backups restore (into a throwaway site that is dropped again)?" y \
+			|| { cron_remove "verify:$BENCH"; return 0; }
+		ask_when at "When" "$( [[ -n "$cur" ]] && cron_day_time "$cur" || echo 'sun 04:30')"
+	fi
+	sched=$(when_cron "$at" sun)
+	schedule_root_password
+	cron_set "verify:$BENCH" "$sched" "$(cron_cmd 'verify --notify' "$BACKUP_DIR/verify.log")"
+	success "Backup check scheduled: $sched (log: $BACKUP_DIR/verify.log)"
+	[[ -n "$NOTIFY_WEBHOOK" ]] || warn "No webhook set: broken backups only show in the log and in ./ops.sh status."
+}
+
+# schedule_updates <none|notify|auto|""> <at>: alert about new upstream commits, or install them
+schedule_updates() {
+	local mode=$1 at=$2 sched def=1 cur
+	cur=$(cron_get "updates:$BENCH")
+	[[ "$cur" == *auto-update* ]] && def=3
+	[[ "$cur" == *'updates --notify'* ]] && def=2
+	if [[ -z "$mode" ]]; then
+		choose mode "App updates" "$def" \
+			"none|Do not check for updates" \
+			"notify|Alert the webhook when installed apps have new upstream commits (daily check)" \
+			"auto|Install updates unattended in a weekly maintenance window (restore point + rollback)"
+	fi
+	case "$mode" in
+		none) cron_remove "updates:$BENCH"; [[ -n "$cur" ]] && info "Removed the update job."; return 0 ;;
+		notify)
+			if [[ -z "$NOTIFY_WEBHOOK" ]]; then warn "Update alerts need a webhook URL; not scheduled."; return 0; fi
+			[[ -n "$at" ]] || ask_when at "Check at" "daily 07:00"
+			sched=$(when_cron "$at" daily)
+			cron_set "updates:$BENCH" "$sched" "$(cron_cmd 'updates --notify' "$BACKUP_DIR/updates.log")"
+			success "Update check scheduled: $sched. You get one alert per batch of new commits."
+			;;
+		auto)
+			((PROD)) || warn "$BENCH is a development bench; unattended updates are meant for servers."
+			[[ -n "$at" ]] || ask_when at "Maintenance window starts" "sun 03:00"
+			sched=$(when_cron "$at" sun)
+			cron_set "updates:$BENCH" "$sched" "$(cron_cmd auto-update "$BACKUP_DIR/update.log")"
+			success "Unattended updates scheduled: $sched (only when apps have new commits; log: $BACKUP_DIR/update.log)"
+			info "Each run takes a restore point first and rolls back if the update or the health check fails."
+			[[ -n "$NOTIFY_WEBHOOK" ]] || warn "No webhook set: you will not hear about failed or rolled-back updates."
+			;;
+	esac
+}
+
+# ask_when <varname> <prompt> <default "day HH:MM">: a validated weekly (or daily) time
+ask_when() {
+	local __v=$1 __p=$2 __d=$3 __w
+	while true; do
+		ask __w "$__p (e.g. sun 04:30, or daily 03:00; server time $(date +%Z))" "$__d"
+		when_cron "$__w" >/dev/null && break
+		warn "Use a day (sun..sat or daily) and a 24-hour HH:MM time."
+		[[ "${ASSUME_DEFAULTS:-0}" == 1 ]] && die "Invalid time: $__w"
+	done
+	printf -v "$__v" '%s' "$__w"
+}
+
+# schedule_root_password: make sure the weekly restore test can log in to MariaDB as root.
+schedule_root_password() {
+	local pw saved=''
+	saved=$(DB_ROOT_PASSWORD='' ops_db_root_password "$BENCH" || true)
+	if [[ -n "$saved" ]] && mariadb_password_works "$saved"; then
+		[[ -z "${DB_ROOT_PASSWORD:-}" || "$DB_ROOT_PASSWORD" == "$saved" ]] && return 0
+	fi
+	if [[ -n "${DB_ROOT_PASSWORD:-}" ]] && mariadb_password_works "$DB_ROOT_PASSWORD"; then
+		ops_save_db_root_password "$BENCH" "$DB_ROOT_PASSWORD"; return 0
+	fi
+	if [[ "${ASSUME_DEFAULTS:-0}" == 1 ]]; then
+		warn "No working MariaDB root password (set DB_ROOT_PASSWORD): the weekly check only tests the files, not a restore."
+		return 0
+	fi
+	info "The test restore creates and drops a database, which needs the MariaDB root password."
+	if ask_yes_no "Save the MariaDB root password (mode 600, in ~/.frappe-credentials) for the weekly test restore?" y; then
+		get_db_root_pw
+		pw=$DB_ROOT_PW
+		ops_save_db_root_password "$BENCH" "$pw"
+	else
+		warn "The weekly check will only test the backup files, not a restore."
+	fi
+}
+
 cmd_schedule() {
+	local remove=0 verify_at='' no_verify=0 updates='' update_at=''
+	while (($#)); do
+		case "$1" in
+			--remove) remove=1 ;;
+			--verify-at) verify_at=${2:-}; shift ;;
+			--no-verify) no_verify=1 ;;
+			--updates) updates=${2:-}; shift ;;
+			--update-at) update_at=${2:-}; shift ;;
+			*) die "Unknown option for schedule: $1" ;;
+		esac
+		shift
+	done
+	case "$updates" in ''|none|notify|auto) ;; *) die "--updates takes none, notify or auto." ;; esac
+	[[ -z "$verify_at" ]] || when_cron "$verify_at" sun >/dev/null || die "Invalid --verify-at: $verify_at (e.g. 'sun 04:30')"
+	[[ -z "$update_at" ]] || when_cron "$update_at" sun >/dev/null || die "Invalid --update-at: $update_at (e.g. 'sun 03:00')"
 	header "Automatic backups and monitoring for $BENCH_NAME"
-	local cur when freq hh mm sched
+	local cur when freq hh mm sched tag
 	cur=$(cron_get "backup:$BENCH")
 	[[ -n "$cur" ]] && info "Current schedule: ${cur%% cd *}"
-	if [[ " $* " == *" --remove "* ]]; then
-		cron_remove "backup:$BENCH"; cron_remove "status:$BENCH"
-		success "Removed the backup and health check jobs of $BENCH_NAME."
+	if ((remove)); then
+		for tag in backup status verify updates; do cron_remove "$tag:$BENCH"; done
+		success "Removed the backup, health check, backup check and update jobs of $BENCH_NAME."
 		return 0
 	fi
 	ask BACKUP_DIR "Local backup folder" "$BACKUP_DIR"
@@ -293,6 +404,8 @@ cmd_schedule() {
 		success "Health checks scheduled every 10 minutes."
 		ops_notify ok "Alerts for bench $BENCH_NAME are set up."
 	fi
+	schedule_verify "$verify_at" "$no_verify"
+	schedule_updates "$updates" "$update_at"
 	if ask_yes_no "Run a backup now to test the setup?" y; then cmd_backup; fi
 }
 
@@ -452,7 +565,7 @@ cmd_status() {
 	for a in "$@"; do case "$a" in --notify) notify=1 ;; --quiet) ;; *) die "Unknown option for status: $a" ;; esac; done
 	((QUIET)) || header "Health of $BENCH ($( ((PROD)) && echo production || echo development))"
 	local -a sites=()
-	mapfile -t sites < <(bench_sites "$BENCH")
+	mapfile -t sites < <(real_sites)
 
 	# Database
 	if ((${#sites[@]})) && site_db_reachable "$BENCH" "${sites[0]}"; then st ok MariaDB "reachable"
@@ -544,6 +657,17 @@ cmd_status() {
 		fi
 		if [[ -n "$OFFSITE_REMOTE" ]]; then st ok "offsite copy" "$OFFSITE_REMOTE"; else st warn "offsite copy" "not set up"; fi
 	fi
+	# Result of the last ./ops.sh verify
+	local vlevel vtime vmsg vdays
+	if [[ -f "$BACKUP_DIR/.verify-state" ]] && read -r vlevel vtime vmsg <"$BACKUP_DIR/.verify-state" && [[ "$vtime" =~ ^[0-9]+$ ]]; then
+		vdays=$(( ($(date +%s) - vtime) / 86400 ))
+		case "$vlevel" in
+			ok) if ((vdays > 8)) && [[ -n "$(cron_get "verify:$BENCH")" ]]; then st warn "backup check" "last passed $vdays days ago"
+				else st ok "backup check" "passed $vdays day(s) ago"; fi ;;
+			*) st warn "backup check" "${vmsg:-problems} ($vdays day(s) ago, ./ops.sh verify)" ;;
+		esac
+	elif ((PROD)); then st info "backup check" "never run (./ops.sh verify)"
+	fi
 
 	local label
 	case "$ST_LEVEL" in 0) label=ok ;; 1) label=warn ;; *) label=fail ;; esac
@@ -573,6 +697,160 @@ status_notify() {
 		fi
 		printf '%s %s\n' "$now" "$t" >"$state"
 	fi
+}
+
+# --------------------------------------------------------------------------
+# verify: are the newest backups complete, and do they restore?
+# --------------------------------------------------------------------------
+cmd_verify() {
+	local only='' restore=1 notify=0
+	while (($#)); do
+		case "$1" in
+			--site) only=${2:-}; shift ;;
+			--no-restore) restore=0 ;;
+			--notify) notify=1 ;;
+			*) die "Unknown option for verify: $1" ;;
+		esac
+		shift
+	done
+	local -a sites=() fails=() warns=()
+	if [[ -n "$only" ]]; then pick_site only "" "$only"; sites=("$only")
+	else mapfile -t sites < <(real_sites)
+	fi
+	((${#sites[@]})) || { warn "This bench has no sites."; return 0; }
+	header "Checking the newest backups of $BENCH_NAME"
+
+	local pw=''
+	if ((restore)); then
+		pw=$(ops_db_root_password "$BENCH" || true)
+		if [[ -n "$pw" ]] && ! mariadb_password_works "$pw"; then warn "The saved MariaDB root password does not work."; pw=''; fi
+		if [[ -z "$pw" && "${ASSUME_DEFAULTS:-0}" != 1 ]] && ask_yes_no "The test restore needs the MariaDB root password. Enter it now?" y; then
+			get_db_root_pw; pw=$DB_ROOT_PW
+		fi
+		if [[ -z "$pw" ]]; then
+			restore=0
+			warns+=("restore test skipped: no MariaDB root password (save one with ./ops.sh schedule, or set DB_ROOT_PASSWORD)")
+			warn "${warns[-1]}"
+		else
+			mask_secret "$pw"
+			ensure_bench_redis "$BENCH"
+			on_exit restore_test_cleanup
+			local left
+			for left in $(restore_test_leftovers "$BENCH"); do
+				info "Removing $left, left behind by an interrupted check"
+				restore_test_drop "$BENCH" "$left" "$pw" || warn "Could not remove $left."
+			done
+		fi
+	fi
+
+	local s dir set out line
+	out=$(mktemp)
+	for s in "${sites[@]}"; do
+		dir="$BACKUP_DIR/$s"
+		set=$(backup_sets "$dir" | head -1)
+		if [[ -z "$set" ]]; then warns+=("$s: no backups in $dir"); warn "$s: no backups in $dir"; continue; fi
+		info "$s: newest backup $(set_label "$dir" "$set")"
+		if ! verify_backup_set "$dir" "$set" >"$out"; then
+			while IFS= read -r line; do fails+=("$s ($set): $line"); error "$s: $line"; done <"$out"
+			continue
+		fi
+		success "$s: every file of $set is complete."
+		((restore)) || continue
+		if restore_test "$BENCH" "$s" "$dir" "$set" "$pw" >"$out"; then
+			success "$s: $set restored into a throwaway site, which was dropped again."
+		else
+			while IFS= read -r line; do fails+=("$s ($set): $line"); error "$s: $line"; done <"$out"
+		fi
+	done
+	rm -f "$out"
+
+	local level=0 state="$BACKUP_DIR/.verify-state" prev=''
+	((${#warns[@]})) && level=1
+	((${#fails[@]})) && level=2
+	[[ -f "$state" ]] && read -r prev _ <"$state"
+	mkdir -p "$BACKUP_DIR"
+	echo >&2
+	case "$level" in
+		0) printf 'ok %s\n' "$(date +%s)" >"$state"; success "All backups checked out." ;;
+		1) printf 'warn %s %s\n' "$(date +%s)" "$(IFS=';'; echo "${warns[*]}")" >"$state"; warn "Checked with ${#warns[@]} warning(s)." ;;
+		2) printf 'fail %s %s\n' "$(date +%s)" "$(IFS=';'; echo "${fails[*]}")" >"$state"; error "Broken backups: ${#fails[@]} problem(s)." ;;
+	esac
+	if ((notify)); then
+		if ((level == 2)); then ops_notify fail "Backups of bench $BENCH_NAME exist but are broken: $(IFS=';'; echo "${fails[*]}")"
+		elif ((level == 1)); then ops_notify warn "Backup check of bench $BENCH_NAME: $(IFS=';'; echo "${warns[*]}")"
+		elif [[ "$prev" == fail || "$prev" == warn ]]; then ops_notify ok "Backups of bench $BENCH_NAME check out again."
+		elif [[ "${NOTIFY_ON_SUCCESS:-0}" == 1 ]]; then ops_notify ok "Backups of bench $BENCH_NAME check out (${#sites[@]} site(s))."
+		fi
+	fi
+	exit "$level"
+}
+
+# --------------------------------------------------------------------------
+# updates: new upstream commits; auto-update: install them unattended
+# --------------------------------------------------------------------------
+# collect_updates: fills UPD_LIST ("app (N new on branch)"), UPD_KEY and UPD_UNKNOWN
+UPD_LIST=() UPD_UNKNOWN=() UPD_KEY=''
+collect_updates() {
+	local app branch n sha
+	UPD_LIST=() UPD_UNKNOWN=() UPD_KEY=''
+	while read -r app branch n sha; do
+		[[ -n "$app" ]] || continue
+		if [[ "$n" == '?' ]]; then UPD_UNKNOWN+=("$app"); continue; fi
+		UPD_LIST+=("$app ($n new on $branch)")
+		UPD_KEY+="$app@$sha "
+	done < <(bench_new_commits "$BENCH")
+	((${#UPD_UNKNOWN[@]})) && warn "Could not reach the repository of: ${UPD_UNKNOWN[*]}"
+	return 0
+}
+
+cmd_updates() {
+	local notify=0 a
+	for a in "$@"; do case "$a" in --notify) notify=1 ;; *) die "Unknown option for updates: $a" ;; esac; done
+	header "Upstream updates for $BENCH_NAME"
+	collect_updates
+	local state="$BACKUP_DIR/.updates-state"
+	if ((${#UPD_LIST[@]} == 0)); then
+		success "Every app is up to date with its branch."
+		rm -f "$state"
+		return 0
+	fi
+	for a in "${UPD_LIST[@]}"; do info "$a"; done
+	info "Install them with ./update-bench.sh (or schedule unattended updates with ./ops.sh schedule)."
+	((notify)) && notify_once "$state" "$UPD_KEY" info \
+		"Updates available on bench $BENCH_NAME: $(printf '%s, ' "${UPD_LIST[@]}" | sed 's/, $//'). Install with ./update-bench.sh"
+	return 0
+}
+
+cmd_auto_update() {
+	local always=0 a rc=0 out
+	for a in "$@"; do case "$a" in --always) always=1 ;; *) die "Unknown option for auto-update: $a" ;; esac; done
+	header "Unattended update of $BENCH_NAME"
+	collect_updates
+	if ((${#UPD_LIST[@]} == 0 && !always)); then
+		info "No new upstream commits; nothing to do."
+		return 0
+	fi
+	local what
+	what=$(printf '%s, ' "${UPD_LIST[@]}" | sed 's/, $//')
+	info "Updating: ${what:-every app (--always)}"
+	out=$(mktemp)
+	# update-bench.sh takes a restore point and rolls back on failure; it stays quiet here so that
+	# exactly one alert says how the run ended.
+	NOTIFY_WEBHOOK='' ASSUME_DEFAULTS=1 BENCH_PATH=$BENCH \
+		bash "$SCRIPT_DIR/update-bench.sh" --yes --plain --action update "$BENCH" 2>&1 | tee "$out" >&2 || rc=${PIPESTATUS[0]}
+	if ((rc == 0)); then
+		rm -f "$out" "$BACKUP_DIR/.updates-state"
+		ops_notify ok "Bench $BENCH_NAME updated: ${what:-all apps}."
+		success "Update finished."
+		return 0
+	fi
+	local how="failed (exit $rc)"
+	if grep -q 'the bench was rolled back' "$out"; then how='failed and was rolled back; the sites run the previous version'
+	elif grep -q 'Rollback had errors' "$out"; then how='failed and the rollback had errors: run ./ops.sh rollback'
+	fi
+	rm -f "$out"
+	ops_notify fail "Unattended update of bench $BENCH_NAME $how. Log: ${FSS_LOG_DIR:-~/frappe-setup-logs}"
+	die "The update $how."
 }
 
 # --------------------------------------------------------------------------
@@ -804,6 +1082,9 @@ run_cmd() {
 		restore) cmd_restore "$@" ;;
 		rollback) cmd_rollback "$@" ;;
 		status) cmd_status "$@" ;;
+		verify) cmd_verify "$@" ;;
+		updates) cmd_updates "$@" ;;
+		auto-update) cmd_auto_update "$@" ;;
 		secure) cmd_secure "$@" ;;
 		domain) cmd_domain "$@" ;;
 		ssl) cmd_ssl "$@" ;;
@@ -821,6 +1102,8 @@ menu=(
 	"schedule|Automatic backups, offsite copies and alerts"
 	"restore|Restore a site from a backup"
 	"rollback|Undo an update (restore point)"
+	"verify|Check that the newest backups restore (throwaway site)"
+	"updates|Show apps with new upstream commits"
 )
 ((PROD)) && menu+=("secure|Firewall, fail2ban, swap, security updates, MariaDB tuning" "domain|Add or remove a custom domain" "ssl|Certificates and renewal")
 menu+=("quit|Exit")
