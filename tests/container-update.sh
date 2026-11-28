@@ -57,7 +57,7 @@ site_answers() {
 # check_bench <major> <python>: code, Python env, database and site all match <major>
 check_bench() {
 	local major=$1 py=$2 branch ver dbver
-	branch=$(git -C "$BENCH/apps/frappe" rev-parse --abbrev-ref HEAD)
+	branch=$(as_frappe "git -C apps/frappe rev-parse --abbrev-ref HEAD")  # as root, git refuses the repo (owned by frappe)
 	ver=$(grep -oE '__version__\s*=\s*"[^"]+"' "$BENCH/apps/frappe/frappe/__init__.py" | grep -oE '[0-9][^"]*')
 	dbver=$(frappe_db_version)
 	echo "frappe branch=$branch code=$ver database=$dbver python=$(env_python) node=$(as_frappe 'node --version' || true)"
