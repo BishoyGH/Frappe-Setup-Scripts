@@ -18,6 +18,7 @@ main menu. The questions appear as dialog boxes (arrow keys, Space to tick, Ente
 | `install.sh` | Checks the machine, installs every prerequisite, creates a bench, fetches the apps you pick and (optionally) creates a site, for **development** or **production** |
 | `update-bench.sh` | Updates an existing bench and **all** of its sites, or upgrades it to a new Frappe major version |
 | `manage-sites.sh` | Create, migrate, back up, restore and remove sites; install or uninstall apps; get new apps; set the default site; HTTPS / developer mode |
+| `bench-config.sh` | View and change bench settings (workers, ports, developer mode, maintenance mode, Redis, nginx), bench-wide or per site, and restart when needed |
 | `ops.sh` | Production operations: scheduled backups with retention and encrypted offsite copies, restore (also from another server), rollback of a failed update, health checks with alerts, firewall/fail2ban/MariaDB tuning, custom domains and certificate renewal |
 | `get.sh` | The one-line installer above |
 
@@ -225,6 +226,62 @@ when there are several.
 
 `./manage-sites.sh install-app --help` lists the options (`--no-migrate`, `--no-restart`, ...).
 
+## Bench settings (`bench-config.sh`)
+
+Every setting on Frappe's [configuration page](https://docs.frappe.io/framework/user/en/basics/site_config)
+is in a menu, in groups, with its current value. Pick a group, pick a setting, then choose or type the
+new value. It is checked before it is saved. You can work on the bench-wide file
+(`common_site_config.json`) or on one site's overrides (`site_config.json`). Settings that only make
+sense in one place are only offered there: ports and workers bench-wide, database name and encryption
+key per site.
+
+| Group | Settings |
+| --- | --- |
+| General | developer mode, maintenance mode, pause or turn off the scheduler, server scripts, `host_name`, setup wizard, tests, `install_apps`, default Administrator password |
+| Outgoing email | `mute_emails`, SMTP server, port, TLS/SSL, login and password, default sender address and name, error report address |
+| Security and sessions | multiple sessions and logins, `allow_cors`, `allowed_referrers`, CSRF, `rate_limit`, encryption keys |
+| Website, uploads and data | website, session and search caches, realtime in the browser, `max_file_size`, report and import limits, backup file age, `robots.txt`, extra desk JS/CSS, Google Analytics |
+| Workers and performance | background and gunicorn workers, `gunicorn_max_requests`, `http_timeout`, custom `workers` queues, scheduler interval |
+| Ports and web server | web, socket.io and file watcher ports, `http_port`, `socketio_backend`, `serve_default_site`, `dns_multitenant` |
+| Redis | cache, queue and socket.io URLs, Redis Sentinel for the cache and the queue |
+| Database | remote host, port or socket, TLS files, engine, name, user, password, RDS, `local_infile`, admin login |
+| Read replica | `read_from_replica` and the replica's host, name and password |
+| Logging and debugging | `logging`, request logger, `monitor`, error snapshots |
+| Bench | restart after `bench update`, release bench, live reload, `frappe_user`, `extra_config` |
+
+The checks depend on the setting:
+
+- on/off settings are a choice, and a few others pick from a list (`socketio_backend`, `db_type`)
+- numbers must be in range
+- a port must be 1024 or higher and must not be used by another port or Redis of this bench, by another bench, or by anything already listening
+- URLs, host names, email addresses and absolute paths must be well formed
+- lists take values separated by commas or a JSON array, and objects (`workers`, `rate_limit`) take JSON
+- passwords are typed hidden and never shown
+
+Changing database keys, the encryption key, CSRF, CORS or `frappe_user` asks for confirmation first,
+because a wrong value can lock you out of a site.
+
+When you leave, the changes are applied. The cache is cleared when it needs to be, and a production
+bench is restarted. nginx and supervisor are regenerated after port, worker and nginx changes. In
+development the Procfile is regenerated after a port change and you are told to restart `bench start`.
+"Another setting" sets any other key (for example the PayPal or Dropbox integration keys). Numbers,
+`true`/`false` and JSON are stored as such, anything else as text. "Remove a setting" deletes a key so
+the default (or, for a site, the bench-wide value) applies again. The same menu is under
+`./frappe-setup.sh` → config and `./manage-sites.sh` → config.
+
+Without the menu, for scripts and automation:
+
+```bash
+./bench-config.sh show --bench ~/frappe-bench               # current values (--all: every key, --site: one site)
+./bench-config.sh set background_workers=2 gunicorn_workers=9 --bench ~/frappe-bench --yes
+./bench-config.sh set developer_mode=on --site dev.localhost
+./bench-config.sh unset http_timeout --yes                  # back to the default
+```
+
+`set` checks every value and saves the valid ones; it exits non-zero if any was refused. With `--yes`
+nothing is asked (name the bench with `--bench` when there are several), and `--no-restart` saves
+without restarting or reloading a production bench. `./bench-config.sh --help` lists all of it.
+
 ## Production operations (`ops.sh`)
 
 ```bash
@@ -352,11 +409,13 @@ frappe-setup.sh     main menu
 install.sh          new bench
 update-bench.sh     update / upgrade a bench
 manage-sites.sh     site management
+bench-config.sh     bench settings (common_site_config.json / site_config.json)
 ops.sh              backups, restore, rollback, health checks, hardening, domains
 lib/common.sh       prompts, OS detection, services, bench helpers
 lib/ui.sh           dialog boxes (whiptail/dialog) with plain fallback, validation, passwords, progress, summary box
 lib/preflight.sh    system checks (memory, disk, ports, network, DNS) and swap file
 lib/prereqs.sh      packages, MariaDB, wkhtmltopdf, uv/Python, nvm/Node, bench, nginx/supervisor
+lib/benchconfig.sh  known bench settings, reading/writing the config JSON, value checks
 lib/apps.sh         official app catalog, dependencies, branch matching
 lib/ops.sh          backup sets, offsite (rclone), restore points and rollback, health checks, cron
 lib/unattended.sh   preset answers (flags / answers file) and resumable steps
@@ -434,7 +493,7 @@ Older WSL versions can compact the disk with `Optimize-VHD` (Hyper-V) or `diskpa
 | `bench build` is killed / runs out of memory | add swap (the installer offers it when RAM < 4 GB) or more RAM; on WSL set `memory` and `swap` in `.wslconfig` (see [WSL](#wsl)) |
 | "Safety stop" | the disk (on WSL the Windows drive) or memory ran low, or a command printed endlessly; the message says which. Free space, then run the same command again (see [Safety limits](#safety-limits)) |
 | WSL filled C: | see [WSL](#wsl): clean caches, then `wsl --manage <distro> --set-sparse true` |
-| `bench start` says a port is in use | another bench or service uses 8000/9000/11000/13000; `./frappe-setup.sh check` shows which |
+| `bench start` says a port is in use | another bench or service uses 8000/9000/11000/13000; `./frappe-setup.sh check` shows which, and `./bench-config.sh` changes the bench's ports |
 | Let's Encrypt fails | the domain must resolve to this server and ports 80/443 must be open; retry from `manage-sites.sh` → https |
 
 ## Notes
