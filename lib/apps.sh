@@ -124,3 +124,35 @@ pick_app_branch() {
 app_branch_options() {
 	remote_branches "$1" | grep -E '^(version-[0-9]+|main|master|develop|stable)$' | sort -V
 }
+
+# --------------------------------------------------------------------------
+# Apps already in a bench
+# --------------------------------------------------------------------------
+# git_url_key <url>: the same key for https, ssh and .git forms of one repository URL
+# (github.com/frappe/hrms for https://github.com/frappe/hrms, git@github.com:frappe/hrms.git, ...).
+git_url_key() {
+	local u=${1%/}
+	u=${u%.git}
+	u=${u#*://}
+	u=${u#*@}
+	u=${u/://}
+	printf '%s' "${u,,}"
+}
+
+# bench_has_app <bench> <app>: the app's code is in the bench (bench get-app would ask to overwrite it).
+bench_has_app() { [[ -d "$1/apps/$2" ]]; }
+
+# bench_app_for_url <bench> <url>: name of the app in the bench that was fetched from <url>, if any.
+# The name comes from the app itself, so it can differ from the repository's (frappe/health -> healthcare).
+bench_app_for_url() {
+	local bench=$1 key d r
+	key=$(git_url_key "$2")
+	for d in "$bench"/apps/*/; do
+		d=${d%/}
+		[[ -e "$d/.git" ]] || continue
+		while read -r r; do
+			if [[ -n "$r" && "$(git_url_key "$r")" == "$key" ]]; then basename "$d"; return 0; fi
+		done < <(git -C "$d" remote -v 2>/dev/null | awk '{ print $2 }' | sort -u)
+	done
+	return 1
+}

@@ -71,7 +71,7 @@ fi
 choose ACTION "What do you want to do?" "$default" \
 	"install|Install Frappe + apps on this machine (new bench)" \
 	"update|Update or upgrade an existing bench and all its sites" \
-	"sites|Create, migrate, back up, restore or remove sites" \
+	"sites|Sites: create, add apps, migrate, back up, restore, remove" \
 	"ops|Production: scheduled backups, restore, rollback, health, security" \
 	"check|Check this machine (memory, disk, ports, network)" \
 	"quit|Exit"

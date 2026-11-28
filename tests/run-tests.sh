@@ -412,6 +412,115 @@ out=$(guarded g4 -- echo fine); rc=$?
 eq 0 "$rc" "a normal run is not affected"
 [[ "$out" == *fine*after* && "$out" != *Safety* ]] && ok || bad "normal output: $out"
 
+t "git_url_key"
+eq github.com/frappe/hrms "$(git_url_key https://github.com/frappe/hrms)"
+eq github.com/frappe/hrms "$(git_url_key https://github.com/Frappe/hrms.git/)"
+eq github.com/frappe/hrms "$(git_url_key git@github.com:frappe/hrms.git)"
+eq github.com/frappe/hrms "$(git_url_key ssh://git@github.com/frappe/hrms)"
+eq github.com/me/app "$(git_url_key https://user:token@github.com/me/app)"
+
+t "bench_app_for_url"
+FB="$TMP/urlbench"; mkdir -p "$FB/apps"
+git init -q "$FB/apps/healthcare" && git -C "$FB/apps/healthcare" remote add upstream https://github.com/frappe/health
+mkdir -p "$FB/apps/plain"
+eq healthcare "$(bench_app_for_url "$FB" git@github.com:frappe/health.git)" "name differs from the repository"
+bench_app_for_url "$FB" https://github.com/frappe/hrms >/dev/null && bad "unknown URL matched" || ok
+bench_has_app "$FB" plain && ok || bad "bench_has_app"
+bench_has_app "$FB" nope && bad "bench_has_app nope" || ok
+
+t "manage-sites.sh install-app argument handling"
+fails bash "$ROOT/manage-sites.sh" install-app --bogus
+fails bash "$ROOT/manage-sites.sh" install-app --site
+fails bash "$ROOT/manage-sites.sh" install-app --app-url not-a-url
+fails bash "$ROOT/manage-sites.sh" --bogus
+out=$(bash "$ROOT/manage-sites.sh" install-app --help); [[ "$out" == *--app-url* ]] && ok || bad "install-app --help lists options"
+out=$(bash "$ROOT/manage-sites.sh" --help); [[ "$out" == *install-app* ]] && ok || bad "--help mentions install-app"
+out=$(ASSUME_DEFAULTS=1 bash "$ROOT/manage-sites.sh" install-app --yes 2>&1) && bad "--yes without an app" || ok
+[[ "$out" == *"--app NAME or --app-url URL"* ]] && ok || bad "asks for an app: $out"
+
+# End-to-end against a fake bench: a stub `bench` records its calls and acts like get-app,
+# install-app and list-apps would. The scripts refuse to run as root, so this needs a normal user.
+t "manage-sites.sh install-app on a fake bench"
+if [[ "$(id -u)" -eq 0 ]]; then
+	echo "SKIP [$CURRENT] run as a normal user to test this (the scripts refuse root)" >&2
+else
+	mkdir -p "$TMP/bin"
+	cat >"$TMP/bin/bench" <<'STUB'
+#!/usr/bin/env bash
+echo "bench $*" >>"$STUB_LOG"
+site=''
+if [[ "$1" == --site ]]; then site=$2; shift 2; fi
+case "$1" in
+	get-app)
+		url=${*: -1}; name=$(basename "${url%.git}")
+		[[ "$name" == health ]] && name=healthcare
+		git init -q "apps/$name" && git -C "apps/$name" remote add upstream "$url"
+		echo "$name" >>sites/apps.txt ;;
+	list-apps) echo "frappe 16.0.0 version-16"; cat "sites/$site/installed" 2>/dev/null | sed 's/$/ 1.0.0 main/' ;;
+	install-app) shift; [[ -n "${STUB_FAIL_INSTALL:-}" ]] && exit 1; printf '%s\n' "$@" >>"sites/$site/installed" ;;
+esac
+exit 0
+STUB
+	chmod +x "$TMP/bin/bench"
+	mkbench() { # mkbench <dir> <site...>
+		local d=$1 s; shift
+		rm -rf "$d"; mkdir -p "$d/apps" "$d/sites"
+		git init -q "$d/apps/frappe" && git -C "$d/apps/frappe" checkout -q -b version-16
+		git init -q "$d/apps/erpnext" && git -C "$d/apps/erpnext" remote add upstream https://github.com/frappe/erpnext
+		printf 'frappe\nerpnext\n' >"$d/sites/apps.txt"
+		for s in "$@"; do mkdir -p "$d/sites/$s" && echo '{}' >"$d/sites/$s/site_config.json"; done
+	}
+	# A local git repository stands in for a third-party app's URL.
+	APPREPO="$TMP/src/my_app"; git init -q -b main "$APPREPO"
+	git -C "$APPREPO" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+	ms() { PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain \
+		bash "$ROOT/manage-sites.sh" install-app "$@" </dev/null 2>&1; }
+	FBENCH="$TMP/fss-test-bench-$$"
+	mkbench "$FBENCH" one.localhost two.localhost
+
+	: >"$TMP/bench.log"
+	out=$(ms --bench "$FBENCH" --site two.localhost --app hrms --branch version-16 --yes); rc=$?
+	eq 0 "$rc" "official app: exit status ($out)"
+	grep -qx 'bench get-app --branch version-16 https://github.com/frappe/hrms' "$TMP/bench.log" && ok || bad "get-app hrms: $(cat "$TMP/bench.log")"
+	grep -q 'get-app.*erpnext' "$TMP/bench.log" && bad "erpnext was already in the bench" || ok
+	grep -qx 'bench --site two.localhost install-app erpnext hrms' "$TMP/bench.log" && ok || bad "installs the dependency first"
+	grep -qx 'bench --site two.localhost migrate' "$TMP/bench.log" && ok || bad "migrates the site"
+	grep -q 'one.localhost' "$TMP/bench.log" && bad "touched the other site" || ok
+	grep -q 'bench restart' "$TMP/bench.log" && bad "restarted a development bench" || ok
+
+	: >"$TMP/bench.log"
+	out=$(ms --bench "$FBENCH" --site two.localhost --app hrms --yes); rc=$?
+	eq 0 "$rc" "second run: exit status"
+	grep -q 'get-app\|install-app' "$TMP/bench.log" && bad "second run fetched or installed again: $(cat "$TMP/bench.log")" || ok
+	[[ "$out" == *"already on two.localhost"* ]] && ok || bad "says nothing to do: $out"
+
+	: >"$TMP/bench.log"
+	out=$(ms --bench "$FBENCH" --site one.localhost --app-url "$APPREPO" --yes --no-migrate); rc=$?
+	eq 0 "$rc" "git URL app: exit status ($out)"
+	grep -qx "bench get-app --branch main $APPREPO" "$TMP/bench.log" && ok || bad "get-app from URL, branch main: $(cat "$TMP/bench.log")"
+	grep -qx 'bench --site one.localhost install-app my_app' "$TMP/bench.log" && ok || bad "installs the URL app"
+	grep -q 'migrate' "$TMP/bench.log" && bad "--no-migrate was ignored" || ok
+
+	out=$(ms --bench "$FBENCH" --app crm --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"pick one with --site"* ]] && ok || bad "several sites need --site with --yes: $out"
+	out=$(ms --bench "$FBENCH" --site nope.localhost --app crm --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"No site named nope.localhost"* ]] && ok || bad "unknown site: $out"
+	out=$(ms --bench "$FBENCH" --site one.localhost --app not_an_app --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"--app-url"* ]] && ok || bad "unknown app points to --app-url: $out"
+	out=$(STUB_FAIL_INSTALL=1 ms --bench "$FBENCH" --site one.localhost --app erpnext --yes); rc=$?
+	[[ $rc -ne 0 ]] && ok || bad "a failed install-app fails the run: $out"
+
+	# One site: no --site needed. Asked interactively (setsid: no terminal, so prompts read stdin):
+	# "already in the bench" (1), then the first app (1).
+	mkbench "$FBENCH" only.localhost
+	: >"$TMP/bench.log"
+	out=$(printf '1\n1\n' | PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain \
+		setsid -w bash "$ROOT/manage-sites.sh" install-app --bench "$FBENCH" 2>&1); rc=$?
+	eq 0 "$rc" "interactive: exit status ($out)"
+	grep -qx 'bench --site only.localhost install-app erpnext' "$TMP/bench.log" && ok || bad "interactive install: $(cat "$TMP/bench.log")"
+	rm -rf "$FBENCH"
+fi
+
 # --------------------------------------------------------------------------
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))
