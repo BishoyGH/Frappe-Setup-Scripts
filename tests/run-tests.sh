@@ -20,6 +20,8 @@ mkdir -p "$HOME"
 . "$ROOT/lib/ops.sh"
 # shellcheck source=lib/benchconfig.sh
 . "$ROOT/lib/benchconfig.sh"
+# shellcheck source=lib/multibench.sh
+. "$ROOT/lib/multibench.sh"
 
 PASS=0 FAIL=0 CURRENT=''
 t() { CURRENT=$1; }
@@ -730,6 +732,77 @@ STUB
 	eq 4 "$(bc_get "$CF" background_workers)" "menu changed the value"
 	rm -rf "$FB2"
 fi
+
+# --------------------------------------------------------------------------
+t "multibench: ports and names between benches"
+# Last block: it replaces a few helpers (bench, run, bc_port_in_use, bench_is_production) with stubs.
+{
+	# Benches under $HOME; nothing else listens; "production" is decided by a marker file.
+	mkb() { # mkb <dir> <web> <socketio> <queue> <cache> [site...]
+		local d=$1 w=$2 so=$3 q=$4 c=$5 s; shift 5
+		mkdir -p "$d/apps/frappe" "$d/sites" "$d/config"
+		printf '{"webserver_port": %s, "socketio_port": %s, "file_watcher_port": 6787, "redis_queue": "redis://127.0.0.1:%s", "redis_cache": "redis://127.0.0.1:%s"}\n' "$w" "$so" "$q" "$c" >"$d/sites/common_site_config.json"
+		for s in "$@"; do mkdir -p "$d/sites/$s"; echo '{}' >"$d/sites/$s/site_config.json"; done
+	}
+	bench_is_production() { [[ -e "$1/.prod" ]]; }
+	# Only the test's benches, not real ones in /home/*.
+	find_benches() { local d; for d in "$HOME"/*; do is_bench_dir "$d" && printf '%s\n' "$d"; done; return 0; }
+	LISTEN=" "
+	bc_port_in_use() { [[ "$LISTEN" == *" $1 "* ]]; }
+	bench() { echo "$*" >>"$TMP/mb-bench.log"; }
+	run() { "$@"; }
+
+	A=$HOME/mb-a B=$HOME/mb-b
+	mkb "$A" 8000 9000 11000 13000 erp.example.com
+	mkb "$B" 8000 9000 11000 13000
+	ensure_free_bench_ports "$B" 2>/dev/null
+	MBF=$(bc_common_file "$B")
+	eq 8001 "$(bc_get "$MBF" webserver_port)" "web port moved past bench A"
+	eq 9001 "$(bc_get "$MBF" socketio_port)" "socket.io port moved"
+	eq 6788 "$(bc_get "$MBF" file_watcher_port)" "file watcher moved"
+	eq redis://127.0.0.1:11001 "$(bc_get "$MBF" redis_queue)" "redis queue moved"
+	eq redis://127.0.0.1:13001 "$(bc_get "$MBF" redis_cache)" "redis cache moved"
+	grep -qx 'setup redis' "$TMP/mb-bench.log" && ok || bad "redis config regenerated"
+
+	# Nothing to change: no bench calls.
+	: >"$TMP/mb-bench.log"
+	ensure_free_bench_ports "$B" 2>/dev/null
+	[[ -s "$TMP/mb-bench.log" ]] && bad "second run changes nothing" || ok
+
+	# Another program on the next port is skipped too, and a production bench's nginx port counts.
+	C=$HOME/mb-c
+	mkb "$C" 8001 9002 11002 13002
+	LISTEN=" 8002 "
+	touch "$A/.prod"; printf 'server {\n\tlisten 8003;\n\tlisten 80;\n}\n' >"$A/config/nginx.conf"
+	ensure_free_bench_ports "$C" 2>/dev/null
+	eq 8004 "$(bc_get "$(bc_common_file "$C")" webserver_port)" "skips B (8001), a listener (8002) and A's nginx (8003)"
+	eq "80 8003" "$(mb_nginx_ports "$A" | tr '\n' ' ' | sed 's/ $//')" "nginx ports of A"
+	LISTEN=" "
+
+	# Host names: a production bench's sites and custom domains are taken.
+	echo '{"domains": ["shop.example.com", {"domain": "x.example.com"}]}' >"$A/sites/erp.example.com/site_config.json"
+	eq "$A" "$(mb_name_owner "$B" erp.example.com)" "site name served by A"
+	eq "$A" "$(mb_name_owner "$B" SHOP.example.com)" "custom domain served by A (any case)"
+	eq "$A" "$(mb_name_owner "$B" x.example.com)" "domain given as an object"
+	mb_name_owner "$B" new.example.com >/dev/null && bad "new name is free" || ok
+	mb_name_owner "$A" erp.example.com >/dev/null && bad "a bench does not clash with itself" || ok
+	fails valid_site_name_on_server erp.example.com "$B"
+	valid_site_name_on_server new.example.com "$B" >/dev/null && ok || bad "free name accepted"
+	rm "$A/.prod"
+	mb_name_owner "$B" erp.example.com >/dev/null && bad "development benches do not serve names" || ok
+	touch "$A/.prod"
+	eq "$A" "$(mb_port80_owner "$B")" "A has port 80"
+
+	# Sites served by port: a site on a port another bench uses gets a free one.
+	touch "$B/.prod"
+	mkdir -p "$B/sites/two.example.com"; echo '{}' >"$B/sites/two.example.com/site_config.json"
+	printf 'upstream x {}\nserver {\n\tlisten 80;\n\tserver_name\n\t\tone;\n\tlocation / { proxy_set_header X-Frappe-Site-Name one; }\n}\nserver {\n\tlisten 8003;\n\tlisten [::]:8003;\n\tlocation / { proxy_set_header X-Frappe-Site-Name two.example.com; }\n}\n' >"$B/config/nginx.conf"
+	eq "80 one|8003 two.example.com" "$(mb_nginx_site_ports "$B/config/nginx.conf" | paste -sd'|')" "site ports read from nginx.conf"
+	fix_nginx_port_clashes "$B" 2>/dev/null && ok || bad "a clash was fixed"
+	eq 8005 "$(bc_get "$(bc_site_file "$B" two.example.com)" nginx_port)" "two.example.com moved off A's 8003 (8004 is C's web port)"
+	echo '{"webserver_port": 8001, "dns_multitenant": true}' >"$B/sites/common_site_config.json"
+	fix_nginx_port_clashes "$B" 2>/dev/null && bad "DNS multitenant benches are left alone" || ok
+}
 
 # --------------------------------------------------------------------------
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"

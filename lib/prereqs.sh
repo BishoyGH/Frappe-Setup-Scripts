@@ -6,6 +6,9 @@
 [[ -n "${_FSS_PREREQS_LOADED:-}" ]] && return 0
 _FSS_PREREQS_LOADED=1
 
+# shellcheck source=lib/multibench.sh
+. "$(dirname "${BASH_SOURCE[0]}")/multibench.sh"
+
 NVM_VERSION="${NVM_VERSION:-v0.40.8}"
 WKHTMLTOX_RELEASE="${WKHTMLTOX_RELEASE:-0.12.6.1-3}"
 
@@ -410,6 +413,8 @@ start_production_services() {
 bench_setup_nginx() {
 	local bench=$1
 	( cd "$bench" && run bench setup nginx --yes )
+	# A site served by port must not take a port another bench (or program) already uses.
+	if fix_nginx_port_clashes "$bench"; then ( cd "$bench" && run bench setup nginx --yes ); fi
 	# bench always adds "listen [::]:80"; nginx refuses to start where IPv6 is disabled.
 	if [[ ! -s /proc/net/if_inet6 ]] && grep -q 'listen \[::\]' "$bench/config/nginx.conf"; then
 		info "IPv6 is disabled on this machine; removing IPv6 listen lines from the nginx config."
