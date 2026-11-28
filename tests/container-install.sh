@@ -6,6 +6,7 @@
 #   3. the same command a third time: must notice the finished install and exit 0
 #   4. smoke test: the site answers ping (bench execute in development, HTTP via nginx in production)
 #   5. ops.sh: back up the site, restore it from that backup, run the health check
+#   6. remove-bench.sh: remove the bench, check its database, services and files are gone
 #
 # Usage: tests/container-install.sh <development|production> [apps]
 # Expects the repository at /src. Logs go to $FSS_LOG_DIR (default /logs).
@@ -115,4 +116,19 @@ echo "status exit code: $rc"
 if [[ "$MODE" == production ]]; then
 	grep -q "$SITE .*answers /api/method/ping" /tmp/status.log || { echo "status did not see the site answering" >&2; exit 1; }
 fi
+step "remove-bench.sh: remove the bench"
+# Removing nginx/supervisor links needs sudo; the installer only gave frappe sudo while it ran.
+echo 'frappe ALL=(ALL) NOPASSWD:ALL' >/etc/sudoers.d/zz-ci-remove && chmod 440 /etc/sudoers.d/zz-ci-remove
+DB_NAME=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["db_name"])' "/home/frappe/ci-bench/sites/$SITE/site_config.json")
+sudo -u frappe -H env NO_COLOR=1 FSS_LOG_DIR="$FSS_LOG_DIR" DB_ROOT_PASSWORD="$DB_ROOT_PASSWORD" \
+	bash /home/frappe/Frappe-Setup-Scripts/remove-bench.sh --bench /home/frappe/ci-bench --yes --confirm ci-bench </dev/null
+[[ -e /home/frappe/ci-bench ]] && { echo "the bench directory is still there" >&2; exit 1; }
+dbs=$(mariadb -N -B -e "SHOW DATABASES; SELECT User FROM mysql.user")  # root over the socket
+grep -qx "$DB_NAME" <<<"$dbs" && { echo "database/user $DB_NAME was not dropped" >&2; exit 1; }
+ls /home/frappe/frappe-backups/ci-bench/"$SITE"/site_config-final.json >/dev/null || { echo "no final backup of the site config" >&2; exit 1; }
+if [[ "$MODE" == production ]]; then
+	ls /etc/nginx/conf.d/ci-bench.conf /etc/supervisor/conf.d/ci-bench.conf /etc/supervisor.d/ci-bench.ini 2>/dev/null && { echo "nginx/supervisor config left" >&2; exit 1; }
+	supervisorctl status 2>/dev/null | grep -q '^ci-bench' && { echo "supervisor programs left" >&2; exit 1; }
+fi
+crontab -u frappe -l 2>/dev/null | grep -q ci-bench && { echo "cron lines left" >&2; exit 1; }
 echo "All checks passed ($MODE${APPS:+, apps: $APPS})."

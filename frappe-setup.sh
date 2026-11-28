@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Main menu for Frappe-Setup-Scripts.
-# Usage: ./frappe-setup.sh [install|update|sites|config|ops|check] [--plain] [--quiet]
+# Usage: ./frappe-setup.sh [install|update|sites|config|ops|remove|check] [--plain] [--quiet]
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/common.sh
@@ -39,10 +39,11 @@ case "${1:-}" in
 	sites) shift; exec bash "$SCRIPT_DIR/manage-sites.sh" "$@" ;;
 	config) shift; exec bash "$SCRIPT_DIR/bench-config.sh" "$@" ;;
 	ops) shift; exec bash "$SCRIPT_DIR/ops.sh" "$@" ;;
+	remove) shift; exec bash "$SCRIPT_DIR/remove-bench.sh" "$@" ;;
 	check|doctor) shift; run_check "$@"; exit 0 ;;
 	-h|--help) sed -n '2,3p' "$0" | sed 's/^# \{0,1\}//'; echo; ui_flags_help; exit 0 ;;
 	'') ;;
-	*) die "Unknown command: $1 (use install, update, sites, config, ops or check)" ;;
+	*) die "Unknown command: $1 (use install, update, sites, config, ops, remove or check)" ;;
 esac
 
 # Status of the benches already on this machine, shown above the menu.
@@ -77,6 +78,7 @@ choose ACTION "What do you want to do?" "$default" \
 	"config|Bench settings: workers, ports, developer mode, Redis, nginx" \
 	"ops|Production: scheduled backups, restore, rollback, health, security" \
 	"check|Check this machine (memory, disk, ports, network)" \
+	"remove|Remove a bench: back up, then delete its sites, services and files" \
 	"quit|Exit"
 case "$ACTION" in
 	install) exec bash "$SCRIPT_DIR/install.sh" ;;
@@ -85,5 +87,6 @@ case "$ACTION" in
 	config) exec bash "$SCRIPT_DIR/bench-config.sh" ;;
 	ops) exec bash "$SCRIPT_DIR/ops.sh" ;;
 	check) run_check ;;
+	remove) exec bash "$SCRIPT_DIR/remove-bench.sh" ;;
 	quit) exit 0 ;;
 esac

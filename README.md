@@ -20,6 +20,7 @@ main menu. The questions appear as dialog boxes (arrow keys, Space to tick, Ente
 | `manage-sites.sh` | Create, migrate, back up, restore and remove sites; install or uninstall apps; get new apps; copy a site to staging; set the default site; HTTPS / developer mode; start a custom app |
 | `bench-config.sh` | View and change bench settings (workers, ports, developer mode, maintenance mode, Redis, nginx), bench-wide or per site, and restart when needed |
 | `ops.sh` | Production operations: scheduled backups with retention and encrypted offsite copies, restore (also from another server), weekly test restores of the newest backups, update alerts or unattended updates in a maintenance window, rollback of a failed update, health checks with alerts, firewall/fail2ban/MariaDB tuning, custom domains and certificate renewal |
+| `remove-bench.sh` | Removes a bench cleanly: a final backup, then its databases, services, cron jobs, certificates and files |
 | `get.sh` | The one-line installer above |
 
 ## Supported systems
@@ -423,6 +424,34 @@ next to production). Each bench gets its own ports, Redis, supervisor programs a
   services, the site is moved to the next free port (`nginx_port` in its `site_config.json`), and
   `manage-sites.sh` lists which port each site is on after a change.
 
+## Removing a bench (`remove-bench.sh`)
+
+```bash
+./remove-bench.sh                                  # pick the bench, see what goes, type its name to confirm
+./remove-bench.sh --bench ~/frappe-bench --dry-run # only show what would be removed
+DB_ROOT_PASSWORD='…' ./remove-bench.sh --bench ~/old-bench --yes --confirm old-bench
+```
+
+It first shows everything it is about to remove, and nothing happens until you type the bench's name
+(or pass `--confirm <name>` with `--yes`). Then:
+
+1. **Final backup** of every site (database, files, `site_config.json` with its encryption key) into
+   `~/frappe-backups/<bench>/`. If a backup fails, nothing is removed (`--no-backup` skips it).
+2. **Databases**: each site's database and its database user are dropped (MariaDB root password needed).
+3. **Services**: the bench's supervisor programs are stopped and removed and its nginx config is
+   unlinked (production); in development, `bench start`, its Redis and workers running from the
+   bench are stopped. Your shell is never touched, even if it is in the bench directory.
+4. **Certificates** of its sites and custom domains are deleted with certbot (`--keep-certs` keeps them).
+5. **Cron jobs** that `ops.sh` added for this bench are removed; other cron lines that mention the
+   bench's path are shown and removed only if you say so.
+6. **`/etc/hosts`** entries added for its sites, the installer's saved state, and the bench directory.
+
+Kept: the backups and restore points (`--delete-backups` deletes them too), the saved passwords in
+`~/.frappe-credentials/` unless you agree to delete them (they can hold the MariaDB root password
+other benches still use), MariaDB, Redis, nginx and everything else other benches need. Other benches
+are not touched. When the last production bench of the user goes, it offers to remove the sudoers
+file that `bench setup sudoers` added. Restore a removed site into another bench with `./ops.sh restore`.
+
 ## Unattended installs
 
 Every question can be answered in advance, with flags or with an answers file
@@ -506,6 +535,7 @@ update-bench.sh     update / upgrade a bench
 manage-sites.sh     site management
 bench-config.sh     bench settings (common_site_config.json / site_config.json)
 ops.sh              backups, backup checks, restore, rollback, updates, health checks, hardening, domains
+remove-bench.sh     remove a bench (final backup, databases, services, cron, certificates, files)
 lib/common.sh       prompts, OS detection, services, bench helpers
 lib/ui.sh           dialog boxes (whiptail/dialog) with plain fallback, validation, passwords, progress, summary box
 lib/preflight.sh    system checks (memory, disk, ports, network, DNS) and swap file
