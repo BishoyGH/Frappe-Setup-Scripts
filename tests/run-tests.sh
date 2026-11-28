@@ -526,6 +526,73 @@ STUB
 fi
 
 # --------------------------------------------------------------------------
+# End-to-end against a fake development bench: stub bench, MariaDB client, crontab and sudo.
+t "remove-bench.sh on a fake bench"
+if [[ "$(id -u)" -eq 0 ]]; then
+	echo "SKIP [$CURRENT] run as a normal user to test this (the scripts refuse root)" >&2
+else
+	RB="$TMP/rbbin"; mkdir -p "$RB"
+	cat >"$RB/bench" <<'STUB'
+#!/usr/bin/env bash
+echo "bench $*" >>"$STUB_LOG"
+if [[ "$1" == --site && "$3" == backup ]]; then
+	dest=${*: -1}; for a in "$@"; do [[ "$prev" == --backup-path ]] && dest=$a; prev=$a; done
+	[[ -n "${STUB_FAIL_BACKUP:-}" ]] && exit 1
+	mkdir -p "$dest"; : >"$dest/20261128_120000-${2//./_}-database.sql.gz"
+fi
+exit 0
+STUB
+	printf '#!/usr/bin/env bash\necho "mariadb $* pw=$MYSQL_PWD" >>"$STUB_LOG"\nexit 0\n' >"$RB/mariadb"
+	printf '#!/usr/bin/env bash\nif [[ "$1" == -l ]]; then cat "$CRON_FILE" 2>/dev/null; elif [[ "$1" == -r ]]; then rm -f "$CRON_FILE"; else cat >"$CRON_FILE"; fi\n' >"$RB/crontab"
+	printf '#!/usr/bin/env bash\n[[ "$1" == -n ]] && shift\n[[ "$1" == true ]] && exit 0\necho "sudo $*" >>"$STUB_LOG"\nexit 0\n' >"$RB/sudo"
+	chmod +x "$RB"/*
+	rbench() { # rbench <dir> <site...>
+		local d=$1 s; shift
+		rm -rf "$d"; mkdir -p "$d/apps/frappe" "$d/sites"
+		echo '{"db_host": "127.0.0.1"}' >"$d/sites/common_site_config.json"
+		for s in "$@"; do mkdir -p "$d/sites/$s"; printf '{"db_name": "_db_%s", "db_password": "x"}\n' "${s%%.*}" >"$d/sites/$s/site_config.json"; done
+	}
+	rb() { PATH="$RB:$PATH" STUB_LOG="$TMP/rb.log" CRON_FILE="$TMP/cron" FSS_GUARD=0 FSS_UI=plain \
+		DB_ROOT_PASSWORD=rootpw bash "$ROOT/remove-bench.sh" "$@" </dev/null 2>&1; }
+	RBENCH="$HOME/rb-bench"; KEEP="$HOME/rb-other"
+	rbench "$RBENCH" one.localhost two.localhost
+	rbench "$KEEP" other.localhost
+	printf '0 2 * * * /x/ops.sh backup # frappe-ops:backup:%s\n*/10 * * * * /x/ops.sh status # frappe-ops:status:%s\n0 3 * * * echo keep # frappe-ops:backup:%s\n' "$RBENCH" "$RBENCH" "$KEEP" >"$TMP/cron"
+	mkdir -p "$FSS_STATE_DIR"; : >"$FSS_STATE_DIR/install-rb-bench.steps"
+
+	out=$(rb --bench "$RBENCH" --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"--confirm"* ]] && ok || bad "--yes needs --confirm: $out"
+	out=$(rb --bench "$RBENCH" --yes --confirm wrong-name); rc=$?
+	[[ $rc -ne 0 && -d "$RBENCH" ]] && ok || bad "a wrong --confirm removes nothing: $out"
+	out=$(rb --bench "$RBENCH" --dry-run); rc=$?
+	eq 0 "$rc" "dry run: exit status ($out)"
+	[[ -d "$RBENCH" && "$out" == *"one.localhost two.localhost"* && "$out" == *"2 backup/health job"* ]] && ok || bad "dry run lists the plan: $out"
+	out=$(STUB_FAIL_BACKUP=1 rb --bench "$RBENCH" --yes --confirm rb-bench); rc=$?
+	[[ $rc -ne 0 && -d "$RBENCH" && "$out" == *"nothing was removed"* ]] && ok || bad "a failed backup stops before removing: $out"
+
+	: >"$TMP/rb.log"
+	out=$(rb --bench "$RBENCH" --yes --confirm rb-bench); rc=$?
+	eq 0 "$rc" "remove: exit status ($out)"
+	[[ -e "$RBENCH" ]] && bad "bench directory still there" || ok
+	[[ -d "$KEEP" ]] && ok || bad "the other bench was touched"
+	ls "$HOME/frappe-backups/rb-bench/one.localhost/"*-database.sql.gz >/dev/null 2>&1 && ok || bad "final backup of one.localhost"
+	[[ -f "$HOME/frappe-backups/rb-bench/two.localhost/site_config-final.json" ]] && ok || bad "site config kept with the backup"
+	grep -q 'DROP DATABASE IF EXISTS `_db_one`' "$TMP/rb.log" && grep -q "DROP USER IF EXISTS '_db_two'@'%'" "$TMP/rb.log" && ok || bad "databases and users dropped: $(cat "$TMP/rb.log")"
+	grep -q 'pw=rootpw' "$TMP/rb.log" && ok || bad "uses the MariaDB root password"
+	eq 1 "$(grep -c . "$TMP/cron")" "only the other bench's cron line is left"
+	grep -q "$KEEP" "$TMP/cron" && ok || bad "kept the other bench's job"
+	[[ -e "$FSS_STATE_DIR/install-rb-bench.steps" ]] && bad "installer state left" || ok
+	grep -q 'supervisorctl\|nginx' "$TMP/rb.log" && bad "touched nginx/supervisor on a development bench" || ok
+
+	# --delete-backups, no sites.
+	rbench "$RBENCH"
+	out=$(rb --bench "$RBENCH" --yes --confirm rb-bench --delete-backups); rc=$?
+	eq 0 "$rc" "empty bench: exit status ($out)"
+	[[ -e "$HOME/frappe-backups/rb-bench" ]] && bad "--delete-backups left the backups" || ok
+	rm -rf "$KEEP"
+fi
+
+# --------------------------------------------------------------------------
 t "bench config: catalog and values"
 eq flag "$(bc_type developer_mode)"
 eq int:1:32 "$(bc_type background_workers)"
