@@ -346,6 +346,21 @@ t "ops.sh argument handling"
 fails bash "$ROOT/ops.sh" bogus
 bash "$ROOT/ops.sh" --help | grep -q 'rollback' && ok || bad "--help lists commands"
 
+t "bench_node_major"
+mkdir -p "$TMP/nb"
+node() { echo v18.20.4; }
+eq 18 "$(bench_node_major "$TMP/nb")" "no .nvmrc: node on PATH"
+echo ' 24 ' >"$TMP/nb/.nvmrc"
+eq 24 "$(bench_node_major "$TMP/nb")" ".nvmrc wins"
+echo 'v20.1.0' >"$TMP/nb/.nvmrc"
+eq 20 "$(bench_node_major "$TMP/nb")" "full version in .nvmrc"
+unset -f node
+
+t "update-bench.sh argument handling"
+fails bash "$ROOT/update-bench.sh" --to
+fails bash "$ROOT/update-bench.sh" --action update --to version-16
+[[ "$(bash "$ROOT/update-bench.sh" --help)" == *"--to BRANCH"* ]] && ok || bad "--help mentions --to"
+
 t "WSL drive mounts"
 cat >"$TMP/mounts" <<'MOUNTS'
 none /mnt/wsl tmpfs rw,relatime 0 0

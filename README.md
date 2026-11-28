@@ -187,6 +187,7 @@ with `./ops.sh rollback`. The last 3 restore points are kept.
 ```bash
 ./update-bench.sh                     # pick the bench and the action from menus
 ./update-bench.sh ~/frappe-bench      # use this bench
+./update-bench.sh --yes --action upgrade --to version-16 ~/frappe-bench   # upgrade without questions
 ```
 
 ## Managing sites (`manage-sites.sh`)
@@ -365,7 +366,7 @@ Unattended runs use these as given and only warn when one looks weak.
 `--yes`, the bench user is created without a password if `FRAPPE_USER_PASSWORD` is not set, and is
 given passwordless sudo only while the installer runs.
 
-`update-bench.sh` takes `--yes --action update|upgrade|apps|migrate|build [bench-path]`, e.g. for cron:
+`update-bench.sh` takes `--yes --action update|upgrade|apps|migrate|build [--to BRANCH] [bench-path]`, e.g. for cron:
 `./update-bench.sh --yes --action update ~/frappe-bench`. Other variables: `BENCH_PATH` (bench used by
 the update/site/ops scripts), `FSS_LOG_DIR`, `FSS_AUTO_ROLLBACK=0`, `NO_COLOR=1`. For `ops.sh schedule`:
 `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `OFFSITE_CRYPT_PASSWORD`.
@@ -391,6 +392,13 @@ error message names the log file.
 a full unattended install in fresh containers of the newest release of each distro (Ubuntu 24.04 and 26.04,
 the two newest LTS releases; Debian 13; Arch Linux), in development and production mode. Each install is
 stopped half-way on purpose, resumed, re-run, and then checked by pinging the site.
+
+The update jobs (`tests/container-update.sh`, Ubuntu 24.04 production and Debian 13 development) install
+Frappe v15 and run `update-bench.sh --action upgrade --to version-16` with a database trigger that makes
+the migration fail half-way, after the code, Python and Node were already switched. The automatic rollback
+must bring back the v15 code, Python 3.11, Node 18 and the database (a ToDo created before the upgrade
+must still be there) with the site answering again. The same upgrade then runs without the failure and
+must leave the bench on v16.
 
 To keep CI fast, the install jobs cache what apt/pacman, uv, pip and yarn download (one cache per distro,
 renewed monthly and when `lib/prereqs.sh` or `lib/apps.sh` change); every package is still installed and

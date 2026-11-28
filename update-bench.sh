@@ -5,8 +5,9 @@
 #  - apps:    update only some apps
 #  - migrate / build: run just that step
 #
-# Usage: ./update-bench.sh [--yes] [--action update|upgrade|apps|migrate|build] [--plain] [--quiet] [bench-path]
+# Usage: ./update-bench.sh [--yes] [--action update|upgrade|apps|migrate|build] [--to BRANCH] [--plain] [--quiet] [bench-path]
 #   --yes accepts every default (e.g. for cron: ./update-bench.sh --yes --action update ~/frappe-bench)
+#   --to: Frappe branch to upgrade to (e.g. version-16); without it, upgrade asks (default: newest release)
 #   --plain / --quiet: plain prompts instead of dialog boxes / a spinner instead of full output
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -23,18 +24,23 @@ strict_mode
 FSS_ARGS="$*"
 ui_parse_flags "$@"; set -- "${FSS_REST_ARGS[@]}"
 ACTION=''
+UPGRADE_TO=''
 while (($#)); do
 	case "$1" in
-		-h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; echo; ui_flags_help; exit 0 ;;
+		-h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; echo; ui_flags_help; exit 0 ;;
 		-y|--yes|--non-interactive) ASSUME_DEFAULTS=1 ;;
 		--action) [[ $# -ge 2 ]] || die "--action needs a value."; ACTION=$2; shift ;;
 		--action=*) ACTION=${1#*=} ;;
+		--to) [[ $# -ge 2 ]] || die "--to needs a branch."; UPGRADE_TO=$2; shift ;;
+		--to=*) UPGRADE_TO=${1#*=} ;;
 		-*) die "Unknown option: $1 (see --help)" ;;
 		*) BENCH_PATH=$1 ;;
 	esac
 	shift
 done
 case "${ACTION:-update}" in update|upgrade|apps|migrate|build|quit) ;; *) die "Unknown action: $ACTION" ;; esac
+[[ -z "$UPGRADE_TO" || "${ACTION:-upgrade}" == upgrade ]] || die "--to only works with --action upgrade."
+[[ -n "$UPGRADE_TO" && -z "$ACTION" ]] && ACTION=upgrade
 
 setup_logging update-bench
 ui_set_title "Frappe Setup Scripts · Bench updater"
@@ -182,7 +188,13 @@ do_upgrade() {
 		opts+=("$b|Frappe v${b#version-}")
 	done < <(frappe_release_branches 4)
 	opts+=("develop|Unreleased development branch")
-	choose target "Upgrade (or switch) to which version?" 1 "${opts[@]}"
+	if [[ -n "$UPGRADE_TO" ]]; then
+		remote_ref_exists https://github.com/frappe/frappe "$UPGRADE_TO" || die "Branch '$UPGRADE_TO' was not found in frappe/frappe."
+		target=$UPGRADE_TO
+		info "Upgrading to $target (--to)."
+	else
+		choose target "Upgrade (or switch) to which version?" 1 "${opts[@]}"
+	fi
 	major=$(frappe_major_from_ref "$target")
 	if [[ "$major" =~ ^[0-9]+$ && "$current" =~ ^[0-9]+$ ]]; then
 		if ((major < current)); then die "Downgrading ($current -> $major) is not supported by Frappe."; fi

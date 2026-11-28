@@ -285,6 +285,15 @@ offsite_fetch() {
 # --------------------------------------------------------------------------
 restore_points_dir() { printf '%s/restore-points\n' "$BACKUP_DIR"; }
 
+# bench_node_major <bench>: Node major version pinned in <bench>/.nvmrc, else the one on PATH.
+bench_node_major() {
+	local v=''
+	[[ -s "$1/.nvmrc" ]] && v=$(tr -d '[:space:]' <"$1/.nvmrc")
+	[[ -n "$v" ]] || v=$(node --version 2>/dev/null || true)
+	v=${v#v}
+	printf '%s\n' "${v%%.*}"
+}
+
 bench_python_version() {
 	"$1/env/bin/python" -c 'import sys;print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>/dev/null || echo ''
 }
@@ -307,7 +316,10 @@ restore_point_create() {
 		done
 	} >"$dir/apps.lock"
 	bench_python_version "$bench" >"$dir/python.version"
-	[[ -f "$bench/.nvmrc" ]] && cp "$bench/.nvmrc" "$dir/nvmrc"
+	# The Node major the bench builds with: its .nvmrc, or (benches made by install.sh have none)
+	# the node on PATH, so a rollback can undo an upgrade that switched Node.
+	bench_node_major "$bench" >"$dir/nvmrc"
+	[[ -s "$dir/nvmrc" ]] || rm -f "$dir/nvmrc"
 	cp "$bench/sites/apps.txt" "$dir/apps.txt" 2>/dev/null || true
 	for s in $(bench_sites "$bench"); do
 		if ! site_db_reachable "$bench" "$s"; then
@@ -372,8 +384,11 @@ restore_point_rollback() {
 	done <"$dir/apps.lock"
 	[[ -f "$dir/apps.txt" ]] && cp "$dir/apps.txt" "$bench/sites/apps.txt"
 
-	if [[ -f "$dir/nvmrc" ]] && ! cmp -s "$dir/nvmrc" "$bench/.nvmrc"; then
+	local node_changed=0
+	if [[ -s "$dir/nvmrc" && "$(bench_node_major "$bench")" != "$(tr -d '[:space:]' <"$dir/nvmrc")" ]]; then
+		info "Node is $(bench_node_major "$bench"); going back to $(tr -d '[:space:]' <"$dir/nvmrc")"
 		cp "$dir/nvmrc" "$bench/.nvmrc"
+		node_changed=1
 	fi
 	use_node_for_bench "$bench"
 
@@ -399,7 +414,12 @@ restore_point_rollback() {
 	for s in $(bench_sites "$bench"); do ( cd "$bench" && bench --site "$s" clear-cache >/dev/null 2>&1 ) || true; done
 	bench_maintenance "$bench" off
 	if bench_is_production "$bench"; then
-		( cd "$bench" && run bench restart ) || as_root supervisorctl restart all || true
+		if ((node_changed)) && declare -F reload_production >/dev/null; then
+			# The socketio process runs the Node chosen when the supervisor config was written.
+			reload_production "$bench" || warn "Could not regenerate the supervisor/nginx config."
+		else
+			( cd "$bench" && run bench restart ) || as_root supervisorctl restart all || true
+		fi
 	fi
 	if ((failed)); then
 		error "Rollback finished with errors (see above). Restore point kept at $dir"
