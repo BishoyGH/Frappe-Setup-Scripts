@@ -338,6 +338,27 @@ environment win over the file, for example
 The cron jobs run the scripts from where they are, so keep this folder in place (or run `schedule`
 again after moving it).
 
+## Several benches on one machine
+
+Run `install.sh` again to add another bench (for example a second Frappe version, or a staging copy
+next to production). Each bench gets its own ports, Redis, supervisor programs and nginx config.
+
+- **Ports.** `bench init` gives a new bench the next ports after the benches in the same folder. Right
+  after `bench init` the installer also checks the benches of other Linux users, the ports nginx uses
+  for production benches, and any other program listening, and moves a port that is taken to the next
+  free one (web server, socket.io, file watcher, Redis cache and queue). The main menu shows each
+  bench's web port.
+- **Host names.** nginx sends a host name to one bench only, so a production site name (or custom
+  domain) that another production bench already serves is refused, in `install.sh`,
+  `manage-sites.sh` and `ops.sh domain`.
+- **Port 80.** Two production benches can both serve port 80: nginx picks the bench by the name in the
+  address. Opening a site by IP address then reaches only one of them, so the installer leaves out
+  the IP links when another bench has port 80. DNS multitenancy is recommended for every bench.
+- **Sites served by port** (no DNS multitenancy). Every site after the first gets its own port
+  (8001, 8002, ...). When that port is already used by another bench or by one of this bench's own
+  services, the site is moved to the next free port (`nginx_port` in its `site_config.json`), and
+  `manage-sites.sh` lists which port each site is on after a change.
+
 ## Unattended installs
 
 Every question can be answered in advance, with flags or with an answers file
@@ -416,6 +437,7 @@ lib/ui.sh           dialog boxes (whiptail/dialog) with plain fallback, validati
 lib/preflight.sh    system checks (memory, disk, ports, network, DNS) and swap file
 lib/prereqs.sh      packages, MariaDB, wkhtmltopdf, uv/Python, nvm/Node, bench, nginx/supervisor
 lib/benchconfig.sh  known bench settings, reading/writing the config JSON, value checks
+lib/multibench.sh   ports and host names that must not clash between benches
 lib/apps.sh         official app catalog, dependencies, branch matching
 lib/ops.sh          backup sets, offsite (rclone), restore points and rollback, health checks, cron
 lib/unattended.sh   preset answers (flags / answers file) and resumable steps
@@ -493,7 +515,7 @@ Older WSL versions can compact the disk with `Optimize-VHD` (Hyper-V) or `diskpa
 | `bench build` is killed / runs out of memory | add swap (the installer offers it when RAM < 4 GB) or more RAM; on WSL set `memory` and `swap` in `.wslconfig` (see [WSL](#wsl)) |
 | "Safety stop" | the disk (on WSL the Windows drive) or memory ran low, or a command printed endlessly; the message says which. Free space, then run the same command again (see [Safety limits](#safety-limits)) |
 | WSL filled C: | see [WSL](#wsl): clean caches, then `wsl --manage <distro> --set-sparse true` |
-| `bench start` says a port is in use | another bench or service uses 8000/9000/11000/13000; `./frappe-setup.sh check` shows which, and `./bench-config.sh` changes the bench's ports |
+| `bench start` says a port is in use | another bench or service uses one of the bench's ports; `./frappe-setup.sh` lists each bench's web port, `./frappe-setup.sh check` shows what listens, and `./bench-config.sh` changes the bench's ports (see [Several benches](#several-benches-on-one-machine)) |
 | Let's Encrypt fails | the domain must resolve to this server and ports 80/443 must be open; retry from `manage-sites.sh` → https |
 
 ## Notes

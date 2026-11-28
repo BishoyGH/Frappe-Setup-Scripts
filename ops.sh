@@ -732,7 +732,7 @@ for d in c.get("domains", []):
 cmd_domain() {
 	((PROD)) || die "Custom domains need a production bench (nginx)."
 	header "Custom domains"
-	local site act domain
+	local site act domain other
 	pick_site site "Which site?" || return 0
 	local -a doms=()
 	mapfile -t doms < <(site_domains "$site")
@@ -742,6 +742,7 @@ cmd_domain() {
 		add)
 			ask domain "Domain (DNS must point to this server, e.g. erp.example.com)"
 			[[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ ]] || die "Not a valid domain: $domain"
+			if other=$(mb_name_owner "$BENCH" "$domain"); then die "$domain is already served by the bench in $other; remove it there first."; fi
 			grep -q '"dns_multitenant"\s*:\s*true' "$BENCH/sites/common_site_config.json" 2>/dev/null || b config dns_multitenant on
 			b setup add-domain --site "$site" "$domain"
 			reload_production "$BENCH"
