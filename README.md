@@ -196,7 +196,7 @@ above the menu.
 - list sites with their installed apps
 - create a site (apps, admin password, default site, `/etc/hosts` entry in development)
 - install apps on a site / uninstall an app from a site
-- get a new official or custom app into the bench (branch matched to Frappe)
+- get a new official or custom app into the bench (branch matched to Frappe) and install it on a site
 - migrate one site or all sites
 - back up one or all sites (with files, compressed)
 - restore a site from a backup (database plus public and private files)
@@ -205,7 +205,25 @@ above the menu.
 - set the default site
 - production: set up HTTPS with Let's Encrypt; development: toggle developer mode
 
-In production, nginx and supervisor are reloaded automatically after a site is added or removed.
+In production, nginx and supervisor are reloaded automatically after a site is added or removed, and
+the bench is restarted after apps are installed.
+
+### Adding an app to an existing site
+
+`install-app` does the whole job for one site of one bench: `bench get-app` (only when the app is not
+in the bench yet), `bench install-app`, `bench migrate` and, on a production bench, `bench restart`.
+Official apps bring the apps they need (HR brings ERPNext), and the branch defaults to the one that
+matches the bench's Frappe version. Running it again is safe: apps already fetched or installed are
+skipped. Whatever you leave out is asked; with `--yes` nothing is asked, so name the bench and site
+when there are several.
+
+```bash
+./manage-sites.sh install-app                         # asks for bench, site and app
+./manage-sites.sh install-app --bench ~/frappe-bench --site erp.example.com --app hrms --yes
+./manage-sites.sh install-app --site dev.localhost --app-url https://github.com/me/my_app --branch main
+```
+
+`./manage-sites.sh install-app --help` lists the options (`--no-migrate`, `--no-restart`, ...).
 
 ## Production operations (`ops.sh`)
 

@@ -3,7 +3,9 @@
 # list, create, migrate, back up, restore and remove sites; change a site's Administrator password;
 # install/uninstall apps; fetch new apps into the bench; set the default site; HTTPS for production benches.
 #
-# Usage: ./manage-sites.sh [--plain] [--quiet] [bench-path]
+# Usage: ./manage-sites.sh [--plain] [--quiet] [bench-path]       (menu)
+#        ./manage-sites.sh install-app [options]                   (add apps to an existing site)
+# Run ./manage-sites.sh install-app --help for its options.
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/common.sh
@@ -16,12 +18,72 @@ strict_mode
 FSS_ARGS="$*"
 ui_parse_flags "$@"; set -- "${FSS_REST_ARGS[@]}"
 
-if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
-	sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'
+install_app_usage() {
+	cat <<'EOF'
+Usage: ./manage-sites.sh install-app [options]
+
+Fetch an app into a bench (bench get-app) when it is not there yet, install it on an existing site
+(bench install-app), migrate the site and, on a production bench, restart it. Anything not given
+on the command line is asked; with --yes nothing is asked.
+
+      --bench PATH         the bench (asked when there are several; required with --yes then)
+      --site NAME          the site (asked when there are several; required with --yes then)
+      --app LIST           official apps, comma separated (e.g. hrms or erpnext,crm); apps they need
+                           (hrms needs erpnext) are fetched and installed too. An app that is already
+                           in the bench can be named here even when it is not an official one.
+      --app-url URL        an app from any git URL (your own or a third-party app)
+      --branch BRANCH      branch or tag for --app-url, or for the apps named in --app
+                           (default: the branch that matches the bench's Frappe version)
+      --no-migrate         skip bench migrate after installing
+      --no-restart         do not restart a production bench afterwards
+  -y, --yes, --non-interactive   do not ask anything
+
+Examples:
+  ./manage-sites.sh install-app --bench ~/frappe-bench --site erp.example.com --app hrms --yes
+  ./manage-sites.sh install-app --site dev.localhost --app-url https://github.com/me/my_app --branch main
+EOF
 	echo; ui_flags_help
-	exit 0
-fi
-[[ -n "${1:-}" ]] && BENCH_PATH=$1
+}
+
+CMD='' SITE_ARG='' APPS_ARG='' URL_ARG='' BRANCH_ARG='' DO_MIGRATE=1 DO_RESTART=1
+_need_value() { [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "$1 needs a value (see --help)."; }
+case "${1:-}" in
+	-h|--help)
+		sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+		echo; ui_flags_help
+		exit 0 ;;
+	install-app|add-app)
+		CMD=install-app; shift
+		while (($#)); do
+			case "$1" in
+				--bench) _need_value "$@"; BENCH_PATH=$2; shift ;;
+				--site) _need_value "$@"; SITE_ARG=$2; shift ;;
+				--app|--apps) _need_value "$@"; APPS_ARG=$2; shift ;;
+				--app-url|--url) _need_value "$@"; URL_ARG=$2; shift ;;
+				--branch) _need_value "$@"; BRANCH_ARG=$2; shift ;;
+				--no-migrate) DO_MIGRATE=0 ;;
+				--no-restart) DO_RESTART=0 ;;
+				-y|--yes|--non-interactive) export ASSUME_DEFAULTS=1 ;;
+				-h|--help) install_app_usage; exit 0 ;;
+				*) die "Unknown option for install-app: $1 (see --help)" ;;
+			esac
+			shift
+		done
+		if [[ -n "$URL_ARG" ]] && ! _msg=$(valid_git_url "$URL_ARG"); then die "$_msg"; fi
+		if [[ -n "$BRANCH_ARG" && -n "$APPS_ARG" && -n "$URL_ARG" ]]; then
+			die "--branch is ambiguous with both --app and --app-url; run the command once for each."
+		fi
+		if [[ "${ASSUME_DEFAULTS:-0}" == 1 ]]; then
+			[[ -n "$APPS_ARG$URL_ARG" ]] || die "Say which app to install: --app NAME or --app-url URL."
+			if [[ -z "${BENCH_PATH:-}" ]] && (( $(find_benches | grep -c . || true) > 1 )); then
+				die "There are several benches on this machine; pick one with --bench PATH."
+			fi
+		fi
+		;;
+	-*) die "Unknown option: $1 (see --help)" ;;
+	'') ;;
+	*) BENCH_PATH=$1 ;;
+esac
 
 setup_logging manage-sites
 ui_set_title "Frappe Setup Scripts · Site manager"
@@ -122,6 +184,185 @@ create_site() {
 	success "Site $site created."
 }
 
+# --------------------------------------------------------------------------
+# Apps: fetch into the bench, install on a site
+# --------------------------------------------------------------------------
+FRAPPE_BRANCH=$(app_branch "$BENCH" frappe)
+
+# fetch_catalog_app <app> [branch]: bench get-app for an official app, unless it is already in the bench.
+fetch_catalog_app() {
+	local app=$1 branch=${2:-} url
+	if bench_has_app "$BENCH" "$app"; then
+		info "$app is already in the bench (branch $(app_branch "$BENCH" "$app"))."
+		return 0
+	fi
+	url=$(app_repo "$app")
+	if [[ -z "$branch" ]]; then
+		branch=$(pick_app_branch "$url" "$FRAPPE_BRANCH") || { warn "Cannot read the branches of $url."; return 1; }
+		ask branch "Branch for $app (frappe is on $FRAPPE_BRANCH)" "$branch"
+	fi
+	b get-app --branch "$branch" "$url"
+	bench_has_app "$BENCH" "$app" || { warn "bench get-app did not add $app to the bench."; return 1; }
+}
+
+# fetch_url_app <url> [branch]: bench get-app for an app from any git URL, unless the bench already
+# has it. Sets FETCHED_APP to the app's name (which can differ from the repository name).
+FETCHED_APP=''
+fetch_url_app() {
+	local url=$1 branch=${2:-} a
+	if FETCHED_APP=$(bench_app_for_url "$BENCH" "$url"); then
+		info "$url is already in the bench as $FETCHED_APP (branch $(app_branch "$BENCH" "$FETCHED_APP"))."
+		return 0
+	fi
+	local guess
+	guess=$(basename "${url%.git}")
+	if bench_has_app "$BENCH" "$guess"; then
+		warn "The bench already has an app named $guess, fetched from somewhere else."
+		warn "Remove it first (bench remove-app $guess) or name it with --app $guess to install that one."
+		return 1
+	fi
+	if [[ -z "$branch" ]]; then
+		branch=$(pick_app_branch "$url" "$FRAPPE_BRANCH" || echo main)
+		ask branch "Branch or tag of $guess (frappe is on $FRAPPE_BRANCH)" "$branch"
+	fi
+	local -a before=()
+	mapfile -t before < <(find "$BENCH/apps" -mindepth 1 -maxdepth 1 -type d -printf '%f\n')
+	b get-app --branch "$branch" "$url"
+	if FETCHED_APP=$(bench_app_for_url "$BENCH" "$url"); then return 0; fi
+	# Fall back to the folder get-app created (apps whose remote is not the URL we passed).
+	while IFS= read -r a; do
+		[[ " ${before[*]} " == *" $a "* ]] || FETCHED_APP=$a
+	done < <(find "$BENCH/apps" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+	[[ -n "$FETCHED_APP" ]] || { warn "bench get-app did not add $url to the bench."; return 1; }
+}
+
+# fetch_apps <branch> <app...>: fetch official (or already present) apps and the apps they need.
+# Prints nothing; sets FETCHED_APPS to the apps in install order. <branch> applies to the named apps.
+FETCHED_APPS=()
+fetch_apps() {
+	local branch=$1 app; shift
+	local -a named=("$@") chain=()
+	FETCHED_APPS=()
+	for app in "${named[@]}"; do
+		app_in_catalog "$app" || bench_has_app "$BENCH" "$app" \
+			|| die "$app is not an official app and is not in this bench. Use --app-url with its git URL."
+	done
+	mapfile -t chain < <(resolve_app_deps "${named[@]}")
+	for app in "${chain[@]}"; do
+		if [[ " ${named[*]} " == *" $app "* ]]; then fetch_catalog_app "$app" "$branch"
+		else info "$app is needed by ${named[*]}."; fetch_catalog_app "$app"
+		fi
+		FETCHED_APPS+=("$app")
+	done
+}
+
+# restart_after_app_change: production benches serve the new app only after a restart.
+restart_after_app_change() {
+	if ((PROD)); then
+		((DO_RESTART)) || { warn "Not restarting (--no-restart). Run: cd $BENCH && bench restart"; return 0; }
+		info "Restarting the bench so the web and background workers load the new apps."
+		b restart || reload_production "$BENCH"
+	else
+		info "If 'bench start' is running, restart it so the development server loads the new apps."
+	fi
+}
+
+# install_on_site <site> <app...>: install-app for the apps not yet on the site, migrate, restart.
+install_on_site() {
+	local site=$1 a; shift
+	local -a installed=() todo=()
+	mapfile -t installed < <(site_installed_apps "$site")
+	for a in "$@"; do
+		if [[ " ${installed[*]} " == *" $a "* ]]; then info "$a is already installed on $site."
+		elif [[ " ${todo[*]} " != *" $a "* ]]; then todo+=("$a")
+		fi
+	done
+	if ((${#todo[@]} == 0)); then success "Nothing to install: $* already on $site."; return 0; fi
+	b --site "$site" install-app "${todo[@]}"
+	check_site_apps "$BENCH" "$site" "${todo[@]}" || return 1
+	if ((DO_MIGRATE)); then b --site "$site" migrate; fi
+	restart_after_app_change
+	success "Installed ${todo[*]} on $site."
+}
+
+# choose_new_app: menu of official apps not yet in the bench, plus "from a git URL".
+# Sets APPS_ARG or URL_ARG.
+choose_new_app() {
+	local src a
+	local -a opts=()
+	while IFS= read -r a; do
+		bench_has_app "$BENCH" "${a%%|*}" || opts+=("$a")
+	done < <(catalog_menu_options)
+	opts+=("custom|Another app from a git URL")
+	choose src "Which app?" 1 "${opts[@]}"
+	if [[ "$src" == custom ]]; then ask_valid URL_ARG "Git URL of the app" "" valid_git_url
+	else APPS_ARG=$src
+	fi
+}
+
+# get_and_install <site-or-empty>: fetch APPS_ARG / URL_ARG into the bench, then install on a site.
+get_and_install() {
+	local site=$1 a
+	local -a apps=()
+	if [[ -n "$URL_ARG" ]]; then
+		fetch_url_app "$URL_ARG" "$BRANCH_ARG"
+		apps+=("$FETCHED_APP")
+	fi
+	if [[ -n "$APPS_ARG" ]]; then
+		local -a named=()
+		mapfile -t named < <(tr -s ', ' '\n' <<<"$APPS_ARG" | sed '/^$/d')
+		fetch_apps "$BRANCH_ARG" "${named[@]}"
+		apps=("${FETCHED_APPS[@]}" "${apps[@]}")
+	fi
+	((${#apps[@]})) || die "No app to install."
+	if [[ -z "$site" ]]; then
+		if ! ask_yes_no "Install ${apps[*]} on a site now?" y; then
+			((PROD)) && restart_after_app_change
+			success "${apps[*]} added to the bench."
+			return 0
+		fi
+		pick_site site "Install ${apps[*]} on which site?" || return 0
+	fi
+	install_on_site "$site" "${apps[@]}"
+}
+
+# Non-interactive entry point: ./manage-sites.sh install-app [--site ...] [--app ... | --app-url ...]
+cmd_install_app() {
+	header "Install apps on a site"
+	local site=$SITE_ARG
+	local -a sites=()
+	mapfile -t sites < <(bench_sites "$BENCH")
+	((${#sites[@]})) || die "$BENCH has no sites yet. Create one first (./manage-sites.sh, then 'Create a new site')."
+	if [[ -n "$site" ]]; then
+		[[ " ${sites[*]} " == *" $site "* ]] || die "No site named $site in $BENCH. Sites: ${sites[*]}"
+	elif [[ "${ASSUME_DEFAULTS:-0}" == 1 && ${#sites[@]} -gt 1 ]]; then
+		die "$BENCH has several sites (${sites[*]}); pick one with --site NAME."
+	else
+		pick_site site "Install apps on which site?"
+	fi
+	if [[ -z "$APPS_ARG$URL_ARG" ]]; then
+		local -a available=() pick=() installed=()
+		local a
+		mapfile -t installed < <(site_installed_apps "$site")
+		while read -r a; do
+			[[ "$a" == frappe || " ${installed[*]} " == *" $a "* ]] || available+=("$a")
+		done < <(bench_apps "$BENCH")
+		local how=new
+		if ((${#available[@]})); then
+			choose how "Install an app that is already in the bench, or get a new one?" 1 \
+				"bench|already in the bench: ${available[*]}" "new|get a new app (official or from a git URL)"
+		fi
+		if [[ "$how" == bench ]]; then
+			choose_multi pick "Install which apps on $site?" "" "${available[@]}"
+			((${#pick[@]})) || return 0
+			APPS_ARG=$(IFS=,; echo "${pick[*]}")
+		else
+			choose_new_app
+		fi
+	fi
+	get_and_install "$site"
+}
+
 install_app_on_site() {
 	header "Install apps on a site"
 	local site a
@@ -136,10 +377,7 @@ install_app_on_site() {
 	choose_multi pick "Install which apps on $site?" "" "${available[@]}"
 	((${#pick[@]})) || return 0
 	mapfile -t pick < <(resolve_app_deps "${pick[@]}")
-	local -a todo=()
-	for a in "${pick[@]}"; do [[ " ${installed[*]} " == *" $a "* ]] || todo+=("$a"); done
-	b --site "$site" install-app "${todo[@]}"
-	check_site_apps "$BENCH" "$site" "${todo[@]}" && success "Installed ${todo[*]} on $site."
+	install_on_site "$site" "${pick[@]}"
 }
 
 uninstall_app_from_site() {
@@ -159,35 +397,9 @@ uninstall_app_from_site() {
 
 get_new_app() {
 	header "Get a new app into the bench"
-	local frappe_branch target src app url branch a
-	frappe_branch=$(app_branch "$BENCH" frappe)
-	target=$frappe_branch
-	local -a present=() opts=()
-	mapfile -t present < <(bench_apps "$BENCH")
-	while IFS= read -r a; do
-		[[ " ${present[*]} " == *" ${a%%|*} "* ]] || opts+=("$a")
-	done < <(catalog_menu_options)
-	opts+=("custom|Another app from a git URL")
-	choose src "Which app?" 1 "${opts[@]}"
-	if [[ "$src" == custom ]]; then
-		ask_valid url "Git URL of the app" "" valid_git_url
-		app=$(basename "${url%.git}")
-		ask branch "Branch or tag" "$(pick_app_branch "$url" "$target" || echo main)"
-		b get-app --branch "$branch" "$url"
-		return 0
-	fi
-	local -a chain=()
-	mapfile -t chain < <(resolve_app_deps "$src")
-	for app in "${chain[@]}"; do
-		[[ " ${present[*]} " == *" $app "* ]] && continue
-		url=$(app_repo "$app")
-		branch=$(pick_app_branch "$url" "$target") || { warn "Cannot read branches of $url."; return 1; }
-		ask branch "Branch for $app (frappe is on $frappe_branch)" "$branch"
-		b get-app --branch "$branch" "$url"
-	done
-	if ask_yes_no "Install ${chain[*]} on a site now?" y; then install_app_on_site; fi
-	((PROD)) && reload_production "$BENCH"
-	return 0
+	APPS_ARG='' URL_ARG='' BRANCH_ARG=''
+	choose_new_app
+	get_and_install ''
 }
 
 migrate_site() {
@@ -323,6 +535,11 @@ setup_https() {
 	success "HTTPS configured for $site."
 }
 
+if [[ "$CMD" == install-app ]]; then
+	cmd_install_app
+	exit 0
+fi
+
 # --------------------------------------------------------------------------
 # Menu
 # --------------------------------------------------------------------------
@@ -331,7 +548,7 @@ menu_opts=(
 	"create|Create a new site"
 	"install-app|Install apps on a site"
 	"uninstall-app|Uninstall an app from a site"
-	"get-app|Get a new app into the bench"
+	"get-app|Get a new app and install it on a site"
 	"migrate|Migrate (update) a site or all sites"
 	"backup|Back up a site or all sites"
 	"restore|Restore a site from a backup"
