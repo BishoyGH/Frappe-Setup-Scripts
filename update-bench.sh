@@ -5,8 +5,9 @@
 #  - apps:    update only some apps
 #  - migrate / build: run just that step
 #
-# Usage: ./update-bench.sh [--yes] [--action update|upgrade|apps|migrate|build] [--plain] [--quiet] [bench-path]
+# Usage: ./update-bench.sh [--yes] [--action update|upgrade|apps|migrate|build] [--to BRANCH] [--plain] [--quiet] [bench-path]
 #   --yes accepts every default (e.g. for cron: ./update-bench.sh --yes --action update ~/frappe-bench)
+#   --to: Frappe branch to upgrade to (e.g. version-16); without it, upgrade asks (default: newest release)
 #   --plain / --quiet: plain prompts instead of dialog boxes / a spinner instead of full output
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -23,18 +24,23 @@ strict_mode
 FSS_ARGS="$*"
 ui_parse_flags "$@"; set -- "${FSS_REST_ARGS[@]}"
 ACTION=''
+UPGRADE_TO=''
 while (($#)); do
 	case "$1" in
-		-h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; echo; ui_flags_help; exit 0 ;;
+		-h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; echo; ui_flags_help; exit 0 ;;
 		-y|--yes|--non-interactive) ASSUME_DEFAULTS=1 ;;
 		--action) [[ $# -ge 2 ]] || die "--action needs a value."; ACTION=$2; shift ;;
 		--action=*) ACTION=${1#*=} ;;
+		--to) [[ $# -ge 2 ]] || die "--to needs a branch."; UPGRADE_TO=$2; shift ;;
+		--to=*) UPGRADE_TO=${1#*=} ;;
 		-*) die "Unknown option: $1 (see --help)" ;;
 		*) BENCH_PATH=$1 ;;
 	esac
 	shift
 done
 case "${ACTION:-update}" in update|upgrade|apps|migrate|build|quit) ;; *) die "Unknown action: $ACTION" ;; esac
+[[ -z "$UPGRADE_TO" || "${ACTION:-upgrade}" == upgrade ]] || die "--to only works with --action upgrade."
+[[ -n "$UPGRADE_TO" && -z "$ACTION" ]] && ACTION=upgrade
 
 setup_logging update-bench
 ui_set_title "Frappe Setup Scripts · Bench updater"
@@ -172,6 +178,21 @@ run_bench_update() {
 	with_bench "$BENCH" update "$@" || update_failed "bench update"
 }
 
+# switch_app_branch <app> <branch>: check out <branch> of an app from its upstream remote (or origin).
+# Shallow clones (bench's default) stay shallow: only the new branch tip is fetched.
+switch_app_branch() {
+	local app=$1 branch=$2 d="$BENCH/apps/$1" remote=upstream
+	local -a depth=()
+	git -C "$d" remote get-url upstream >/dev/null 2>&1 || remote=origin
+	[[ "$(git -C "$d" rev-parse --is-shallow-repository 2>/dev/null)" == true ]] && depth=(--depth 1)
+	info "$app: switching to $branch ($remote)"
+	git -C "$d" remote set-branches --add "$remote" "$branch" || return 1
+	run git -C "$d" fetch -q "${depth[@]}" "$remote" "+refs/heads/$branch:refs/remotes/$remote/$branch" || return 1
+	# Local changes were stashed or discarded by check_dirty; -f also replaces untracked build files.
+	run git -C "$d" checkout -q -f -B "$branch" "$remote/$branch" || return 1
+	git -C "$d" branch -q --set-upstream-to "$remote/$branch" "$branch" 2>/dev/null || true
+}
+
 do_upgrade() {
 	local current target major py node a branch url
 	current=$(frappe_major_of_bench "$BENCH")
@@ -182,7 +203,13 @@ do_upgrade() {
 		opts+=("$b|Frappe v${b#version-}")
 	done < <(frappe_release_branches 4)
 	opts+=("develop|Unreleased development branch")
-	choose target "Upgrade (or switch) to which version?" 1 "${opts[@]}"
+	if [[ -n "$UPGRADE_TO" ]]; then
+		remote_ref_exists https://github.com/frappe/frappe "$UPGRADE_TO" || die "Branch '$UPGRADE_TO' was not found in frappe/frappe."
+		target=$UPGRADE_TO
+		info "Upgrading to $target (--to)."
+	else
+		choose target "Upgrade (or switch) to which version?" 1 "${opts[@]}"
+	fi
 	major=$(frappe_major_from_ref "$target")
 	if [[ "$major" =~ ^[0-9]+$ && "$current" =~ ^[0-9]+$ ]]; then
 		if ((major < current)); then die "Downgrading ($current -> $major) is not supported by Frappe."; fi
@@ -231,16 +258,13 @@ do_upgrade() {
 	fi
 
 	header "Switching branches"
-	# Group apps by target branch: bench switch-to-branch takes one branch per call.
-	declare -A BY_BRANCH=()
+	# Only the code is switched here. `bench switch-to-branch --upgrade` would also reinstall every app
+	# into the current Python env, which fails when the new version needs a newer Python (v16 needs
+	# 3.14); the env is rebuilt next and `bench update` installs the requirements afterwards.
 	for a in "${APPS[@]}"; do
 		branch=${NEW_BRANCH[$a]}
 		[[ -z "$branch" || "$branch" == "$(app_branch "$BENCH" "$a")" ]] && continue
-		BY_BRANCH[$branch]+="$a "
-	done
-	for branch in "${!BY_BRANCH[@]}"; do
-		# shellcheck disable=SC2086
-		with_bench "$BENCH" switch-to-branch "$branch" ${BY_BRANCH[$branch]} --upgrade || update_failed "Switching to $branch"
+		switch_app_branch "$a" "$branch" || update_failed "Switching $a to $branch"
 	done
 
 	if ((change_py)); then
@@ -252,7 +276,11 @@ do_upgrade() {
 	fi
 
 	header "Installing requirements, migrating sites and building assets"
-	run_bench_update --no-backup --force "${RESET_FLAG[@]}"
+	# After a major version change, bench update rewrites the production config and first asks
+	# "supervisor.conf already exists ... continue? [y/N]". Nobody can answer that in the middle of
+	# this run (with --yes or from cron it aborted the whole upgrade), and reload_production below
+	# writes the config again anyway, so answer yes.
+	{ yes y 2>/dev/null || true; } | with_bench "$BENCH" update --no-backup --force "${RESET_FLAG[@]}" || update_failed "bench update"
 	if [[ -f "$BENCH/.frappe-setup.env" ]]; then
 		sed -i -e "s/^FRAPPE_BRANCH=.*/FRAPPE_BRANCH=$target/" -e "s/^PYTHON_VERSION=.*/PYTHON_VERSION=$py/" \
 			-e "s/^NODE_VERSION=.*/NODE_VERSION=$node/" "$BENCH/.frappe-setup.env"

@@ -348,6 +348,27 @@ t "ops.sh argument handling"
 fails bash "$ROOT/ops.sh" bogus
 bash "$ROOT/ops.sh" --help | grep -q 'rollback' && ok || bad "--help lists commands"
 
+t "bench_node_major"
+mkdir -p "$TMP/nb"
+node() { echo v18.20.4; }
+eq 18 "$(bench_node_major "$TMP/nb")" "no .nvmrc: node on PATH"
+echo ' 24 ' >"$TMP/nb/.nvmrc"
+eq 24 "$(bench_node_major "$TMP/nb")" ".nvmrc wins"
+echo 'v20.1.0' >"$TMP/nb/.nvmrc"
+eq 20 "$(bench_node_major "$TMP/nb")" "full version in .nvmrc"
+unset -f node
+
+t "strip_sql_definers"
+eq '/*!50003 CREATE*/ /*!50003 TRIGGER t BEFORE INSERT ON `x` FOR EACH ROW' \
+	"$(echo '/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER t BEFORE INSERT ON `x` FOR EACH ROW' | strip_sql_definers)" "trigger"
+eq '/*!50013 SQL SECURITY DEFINER */' "$(echo '/*!50013 DEFINER=`root`@`%` SQL SECURITY DEFINER */' | strip_sql_definers)" "view"
+eq "INSERT INTO \`t\` VALUES ('DEFINER=\`a\`@\`b\`');" "$(echo "INSERT INTO \`t\` VALUES ('DEFINER=\`a\`@\`b\`');" | strip_sql_definers)" "data untouched"
+
+t "update-bench.sh argument handling"
+fails bash "$ROOT/update-bench.sh" --to
+fails bash "$ROOT/update-bench.sh" --action update --to version-16
+[[ "$(bash "$ROOT/update-bench.sh" --help)" == *"--to BRANCH"* ]] && ok || bad "--help mentions --to"
+
 t "backup verification: file checks"
 VB="$TMP/verify"; mkdir -p "$VB"
 mkdump() { # mkdump <file.sql.gz> <tables>: a plausible Frappe dump of about <tables> tables
