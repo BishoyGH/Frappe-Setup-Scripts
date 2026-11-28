@@ -128,10 +128,12 @@ PY
 
 # mb_name_owner <bench> <name>: the other production bench that already serves <name>, if any.
 mb_name_owner() {
-	local bench=$1 name=${2,,} other
+	local bench=$1 name=${2,,} other names
 	while IFS= read -r other; do
 		bench_is_production "$other" || continue
-		if mb_bench_names "$other" | tr '[:upper:]' '[:lower:]' | grep -qxF "$name"; then
+		# Read the whole list first: grep -q in a pipe can stop it early (SIGPIPE fails the pipe).
+		names=$(mb_bench_names "$other")
+		if grep -qxF "$name" <<<"${names,,}"; then
 			printf '%s\n' "$other"; return 0
 		fi
 	done < <(mb_other_benches "$bench")
@@ -153,7 +155,7 @@ valid_site_name_on_server() {
 mb_port80_owner() {
 	local other
 	while IFS= read -r other; do
-		mb_nginx_ports "$other" | grep -qx 80 && { printf '%s\n' "$other"; return 0; }
+		[[ $'\n'"$(mb_nginx_ports "$other")"$'\n' == *$'\n80\n'* ]] && { printf '%s\n' "$other"; return 0; }
 	done < <(mb_other_benches "$1")
 	return 1
 }

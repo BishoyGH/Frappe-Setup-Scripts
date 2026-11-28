@@ -745,6 +745,8 @@ t "multibench: ports and names between benches"
 		for s in "$@"; do mkdir -p "$d/sites/$s"; echo '{}' >"$d/sites/$s/site_config.json"; done
 	}
 	bench_is_production() { [[ -e "$1/.prod" ]]; }
+	# Only the test's benches, not real ones in /home/*.
+	find_benches() { local d; for d in "$HOME"/*; do is_bench_dir "$d" && printf '%s\n' "$d"; done; return 0; }
 	LISTEN=" "
 	bc_port_in_use() { [[ "$LISTEN" == *" $1 "* ]]; }
 	bench() { echo "$*" >>"$TMP/mb-bench.log"; }
