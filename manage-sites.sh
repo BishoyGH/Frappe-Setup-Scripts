@@ -170,7 +170,7 @@ case "${1:-}" in
 		fi
 		;;
 	new-app|create-app)
-		CMD=new-app; shift
+		CMD='new-app'; shift
 		while (($#)); do
 			case "$1" in
 				--bench) _need_value "$@"; BENCH_PATH=$2; shift ;;
@@ -265,6 +265,20 @@ after_site_change() {
 	((PROD)) || return 0
 	info "Reloading nginx and bench processes for the new configuration."
 	reload_production "$BENCH"
+	show_site_ports
+}
+
+# show_site_ports: on a bench that serves sites by port (no DNS multitenancy), say which port each
+# site is on, since a new site does not get port 80.
+show_site_ports() {
+	grep -qs '"dns_multitenant"[[:space:]]*:[[:space:]]*\(1\|true\)' "$BENCH/sites/common_site_config.json" && return 0
+	local port site out='' ip
+	ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+	while read -r port site; do
+		out+="   $site  http://${ip:-this-server}:$port"$'\n'
+	done < <(mb_nginx_site_ports "$BENCH/config/nginx.conf")
+	[[ -n "$out" ]] && ui_details "Sites are served by port:"$'\n'"${out%$'\n'}"
+	return 0
 }
 
 # --------------------------------------------------------------------------
@@ -290,7 +304,11 @@ create_site() {
 	header "Create a site"
 	local site admin_pw def_name apps_opts=() apps=() a
 	if ((PROD)); then def_name=$(hostname -f 2>/dev/null || cat /etc/hostname 2>/dev/null || echo site1.local); else def_name="site$(( $(bench_sites "$BENCH" | wc -l) + 1 )).localhost"; fi
-	ask_valid site "Site name" "$def_name" valid_site_name "$BENCH"
+	if ((PROD)); then
+		ask_valid site "Site name" "$def_name" valid_site_name_on_server "$BENCH"
+	else
+		ask_valid site "Site name" "$def_name" valid_site_name "$BENCH"
+	fi
 	ask_new_password admin_pw "Administrator password for $site" "" "$( ((PROD)) && echo 8 || echo 4)" "$site" "${site%%.*}"
 	get_db_root_pw
 	mapfile -t apps_opts < <(bench_apps "$BENCH" | grep -vx frappe || true)
@@ -686,6 +704,9 @@ clone_site() {
 	elif ! _m=$(valid_clone_target "$dst" "$src"); then die "$_m"
 	fi
 	[[ -d "$BENCH/sites/$dst" ]] && exists=1
+	if ((PROD && !exists)) && _m=$(mb_name_owner "$BENCH" "$dst"); then
+		die "$dst is already served by the bench in $_m; nginx can send a name to one bench only."
+	fi
 	if ((exists && !CLONE_REPLACE)); then
 		[[ "${ASSUME_DEFAULTS:-0}" == 1 ]] && die "$dst already exists. Add --replace to overwrite its data with a fresh copy of $src."
 		warn "A site named $dst already exists."

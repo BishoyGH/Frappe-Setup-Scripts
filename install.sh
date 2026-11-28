@@ -425,8 +425,11 @@ if ask_bool_preset CREATE_SITE "Create a site now?" y; then
 	CREATE_SITE=1
 	if preset SITE_NAME "Site name"; then
 		msg=$(valid_hostname_like "$SITE_NAME") || die "SITE_NAME: $msg"
+		if [[ "$MODE" == production ]] && ! ((RESUMING)); then
+			msg=$(valid_site_name_on_server "$SITE_NAME" "$BENCH_PATH") || die "SITE_NAME: $msg"
+		fi
 	elif [[ "$MODE" == production ]]; then
-		ask_valid SITE_NAME "Site name (use the domain name it will be served on, e.g. erp.example.com)" "$(hostname -f 2>/dev/null || cat /etc/hostname 2>/dev/null || echo site1.local)" valid_hostname_like
+		ask_valid SITE_NAME "Site name (use the domain name it will be served on, e.g. erp.example.com)" "$(hostname -f 2>/dev/null || cat /etc/hostname 2>/dev/null || echo site1.local)" valid_site_name_on_server "$BENCH_PATH"
 	else
 		ask_valid SITE_NAME "Site name (*.localhost names open in the browser without editing hosts)" "site1.localhost" valid_hostname_like
 	fi
@@ -457,6 +460,9 @@ if ask_bool_preset CREATE_SITE "Create a site now?" y; then
 	fi
 	if [[ "$MODE" == production ]]; then
 		if [[ "$SITE_NAME" == *.* && "$SITE_NAME" != *.localhost && "$SITE_NAME" != *.local ]]; then
+			if other_bench=$(mb_port80_owner "$BENCH_PATH"); then
+				info "The bench in $other_bench already serves port 80. Both benches can share it: nginx picks the bench by the name in the address."
+			fi
 			ask_bool_preset DNS_MULTITENANT "Serve sites by domain name (DNS multitenancy, recommended)?" y && DNS_MULTITENANT=1
 			if ((DNS_MULTITENANT)); then
 				if preset LETSENCRYPT_EMAIL "Let's Encrypt email"; then
@@ -553,6 +559,8 @@ bench_init() {
 }
 do_bench_init() {
 	step bench-init "bench init" bench_init
+	# bench init only avoids the ports of benches in the same folder; check all the others too.
+	step ports "free ports" ensure_free_bench_ports "$BENCH_PATH"
 	echo "$NODE_VERSION" >"$BENCH_PATH/.nvmrc"
 	use_node_for_bench "$BENCH_PATH"
 	ensure_bench_redis "$BENCH_PATH"
@@ -692,7 +700,8 @@ if ((CREATE_SITE)); then
 	else
 		scheme=http; ((HTTPS_OK)) && scheme=https
 		URLS+=("$scheme://$SITE_NAME")
-		if ((!DNS_MULTITENANT)); then
+		# By IP address nginx can only reach one bench; skip those links when another bench has port 80.
+		if ((!DNS_MULTITENANT)) && ! mb_port80_owner "$BENCH_PATH" >/dev/null; then
 			for ip in $(hostname -I 2>/dev/null); do
 				[[ "$ip" == *:* ]] || URLS+=("http://$ip")
 			done

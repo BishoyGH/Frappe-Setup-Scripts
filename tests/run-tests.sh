@@ -22,6 +22,8 @@ mkdir -p "$HOME"
 . "$ROOT/lib/benchconfig.sh"
 # shellcheck source=lib/sites.sh
 . "$ROOT/lib/sites.sh"
+# shellcheck source=lib/multibench.sh
+. "$ROOT/lib/multibench.sh"
 
 PASS=0 FAIL=0 CURRENT=''
 t() { CURRENT=$1; }
@@ -347,6 +349,129 @@ fi
 t "ops.sh argument handling"
 fails bash "$ROOT/ops.sh" bogus
 bash "$ROOT/ops.sh" --help | grep -q 'rollback' && ok || bad "--help lists commands"
+
+t "backup verification: file checks"
+VB="$TMP/verify"; mkdir -p "$VB"
+mkdump() { # mkdump <file.sql.gz> <tables>: a plausible Frappe dump of about <tables> tables
+	local i
+	{ for ((i = 0; i < $2; i++)); do
+		printf 'CREATE TABLE `tab%s` (`name` varchar(140));\nINSERT INTO `tab%s` VALUES ' "Doc$i" "Doc$i"
+		head -c 3000 /dev/urandom | base64 -w0; echo ';'
+	done; echo 'CREATE TABLE `tabDocType` (`name` varchar(140));'; } | gzip >"$1"
+}
+old=$(date -d '-1 days' +%Y%m%d_%H%M%S); new=$(date +%Y%m%d_%H%M%S)
+mkdump "$VB/$old-s1-database.sql.gz" 40
+mkdump "$VB/$new-s1-database.sql.gz" 40
+tar -czf "$VB/$new-s1-files.tgz" -C "$TMP" verify 2>/dev/null
+echo '{"db_name": "_x"}' >"$VB/$new-s1-site_config_backup.json"
+verify_backup_set "$VB" "$new-s1" >/dev/null && ok || bad "a good set passes: $(verify_backup_set "$VB" "$new-s1")"
+backup_file_problem "$VB/$new-s1-files.tgz" && ok || bad "valid tgz"
+cp "$VB/$new-s1-files.tgz" "$TMP/broken.tgz"; truncate -s 100 "$TMP/broken.tgz"
+eq "broken.tgz is not a valid gzip file (truncated or corrupt)" "$(backup_file_problem "$TMP/broken.tgz")"
+: >"$TMP/empty.sql.gz"; eq "empty.sql.gz is empty" "$(backup_file_problem "$TMP/empty.sql.gz")"
+echo '{' >"$TMP/bad.json"; backup_file_problem "$TMP/bad.json" >/dev/null && bad "invalid JSON passes" || ok
+# Truncated database dump
+cp "$VB/$new-s1-database.sql.gz" "$TMP/keep.gz"
+truncate -s 2000 "$VB/$new-s1-database.sql.gz"
+out=$(verify_backup_set "$VB" "$new-s1"); rc=$?
+[[ $rc -ne 0 && "$out" == *"not a valid gzip"* ]] && ok || bad "truncated dump: $out"
+# Shrunk to a fraction of the previous dump
+mkdump "$VB/$new-s1-database.sql.gz" 5
+out=$(verify_backup_set "$VB" "$new-s1"); rc=$?
+[[ $rc -ne 0 && "$out" == *"shrank from"* ]] && ok || bad "shrunk dump: $out"
+( VERIFY_SHRINK_PCT=5 VERIFY_MIN_DB_KB=1; verify_backup_set "$VB" "$new-s1" >/dev/null ) && ok || bad "VERIFY_SHRINK_PCT relaxes the check"
+# Tiny and not a Frappe dump
+echo 'SELECT 1;' | gzip >"$VB/$new-s1-database.sql.gz"
+out=$(verify_backup_set "$VB" "$new-s1")
+[[ "$out" == *"only 1 KB"* && "$out" == *"has no tables"* ]] && ok || bad "tiny dump: $out"
+mv "$TMP/keep.gz" "$VB/$new-s1-database.sql.gz"
+rm "$VB/$new-s1-database.sql.gz"
+out=$(verify_backup_set "$VB" "$new-s1"); eq "$new-s1 has no database dump" "$out" "set without a dump"
+
+t "backup verification: restore test"
+( mkdir -p "$TMP/rt/sites"
+  bench_sites() { printf '%s\n' site1 fss-verify-20250101000000-1.localhost; }
+  eq fss-verify-20250101000000-1.localhost "$(restore_test_leftovers "$TMP/rt")" "finds leftover throwaway sites"
+  restore_test_drop "$TMP/rt" site1 pw && bad "refuses to drop a real site" || ok
+  df() { printf 'Filesystem 1K-blocks Used Available Use%% Mounted\n/dev/x 100 50 50 50%% /\n'; }
+  out=$(restore_test "$TMP/rt" site1 "$VB" "$old-s1" pw 2>/dev/null); rc=$?
+  [[ $rc -ne 0 && "$out" == *"not enough free disk"* ]] && ok || bad "checks free disk first: $out" )
+
+( RB="$TMP/rtb"; mkdir -p "$RB/sites"; L="$TMP/rt.log"; : >"$L"
+  bench() {
+	echo "$*" >>"$L"
+	case "$1 ${3:-}" in
+		"new-site "*) mkdir -p "sites/$2"; echo '{}' >"sites/$2/site_config.json" ;;
+		"drop-site "*) rm -rf "sites/$2" ;;
+	esac
+	[[ "$*" == *" restore "* && -n "${RT_FAIL:-}" ]] && return 1
+	return 0
+  }
+  site_db_info() { SDB_NAME=_db SDB_TYPE=mariadb SDB_HOST=127.0.0.1 SDB_PORT=3306; }
+  _table_count() { echo "${RT_TABLES:-100}"; }
+  _site_sql() { echo 250; }
+  restore_test "$RB" site1 "$VB" "$old-s1" rootpw >"$TMP/rt.out" 2>/dev/null && ok || bad "restore test passes: $(cat "$TMP/rt.out")"
+  eq '' "$(restore_test_leftovers "$RB")" "throwaway site dropped"
+  grep -n 'pause_scheduler\|mute_emails\| restore ' "$L" | awk -F: '{print $1}' | paste -sd' ' | grep -qE '^[0-9]+ [0-9]+ [0-9]+$' && ok || bad "log: $(cat "$L")"
+  [[ $(grep -n 'mute_emails' "$L" | cut -d: -f1) -lt $(grep -n ' restore ' "$L" | cut -d: -f1) ]] && ok || bad "emails muted before the restore"
+  grep -q "restore $VB/$old-s1-database.sql.gz --db-root-password rootpw --force" "$L" && ok || bad "restore command: $(cat "$L")"
+  RT_FAIL=1 restore_test "$RB" site1 "$VB" "$old-s1" rootpw >"$TMP/rt.out" 2>/dev/null && bad "a failed restore passes" || ok
+  grep -q 'bench restore of .* failed' "$TMP/rt.out" && ok || bad "failure reason: $(cat "$TMP/rt.out")"
+  eq '' "$(restore_test_leftovers "$RB")" "dropped after a failed restore too"
+  # Live site has far more tables than the restored copy (mocked: live 100 -> restored 50)
+  _table_count() { if [[ -n "$_RT_SITE" && -d "$RB/sites/$_RT_SITE" ]]; then echo 50; else echo 100; fi; }
+  restore_test "$RB" site1 "$VB" "$old-s1" rootpw >"$TMP/rt.out" 2>/dev/null && bad "missing tables pass" || ok
+  grep -q 'has 50 tables, the live site 100' "$TMP/rt.out" && ok || bad "table count: $(cat "$TMP/rt.out")" )
+
+t "MariaDB root password for the scheduled check"
+mkdir -p "$HOME/.frappe-credentials"
+printf '# x\nMariaDB root password: s3cr et\nAdministrator password: a\n' >"$HOME/.frappe-credentials/b1.txt"
+eq 's3cr et' "$( DB_ROOT_PASSWORD='' ops_db_root_password "$TMP/b1")" "from the installer's credentials file"
+eq envpw "$( DB_ROOT_PASSWORD=envpw ops_db_root_password "$TMP/b1")" "environment wins"
+ops_save_db_root_password "$TMP/b1" 'n3w' 2>/dev/null
+eq 600 "$(stat -c %a "$HOME/.frappe-credentials/b1-ops.txt")" "saved password is private"
+eq n3w "$( DB_ROOT_PASSWORD='' ops_db_root_password "$TMP/b1")" "the saved one comes first"
+( DB_ROOT_PASSWORD=''; ops_db_root_password "$TMP/none" >/dev/null ) && bad "no password anywhere" || ok
+
+t "weekly schedules"
+eq "30 4 * * 0" "$(weekly_cron sun 04:30)"
+eq "5 23 * * 6" "$(weekly_cron Saturday 23:05)"
+eq "0 7 * * *" "$(weekly_cron daily 7:00)"
+eq "0 3 * * 2" "$(when_cron 'tue 03:00' sun)"
+eq "15 6 * * 0" "$(when_cron '06:15' sun)" "time only uses the default day"
+eq "15 6 * * *" "$(when_cron '06:15')" "default day is daily"
+weekly_cron sun 24:00 >/dev/null && bad "24:00 accepted" || ok
+weekly_cron someday 03:00 >/dev/null && bad "unknown day accepted" || ok
+eq "sun 04:30" "$(cron_day_time '30 4 * * 0 cd /x && ops.sh verify # frappe-ops:verify:/b')"
+eq "daily 07:05" "$(cron_day_time '5 7 * * * cmd')"
+
+t "notify once per change"
+( NOTIFY_WEBHOOK=x; sent=0
+  ops_notify() { sent=$((sent + 1)); }
+  notify_once "$TMP/n.state" "a@1" info "m"; notify_once "$TMP/n.state" "a@1" info "m"
+  eq 1 "$sent" "same key alerts once"
+  notify_once "$TMP/n.state" "a@2" info "m"; eq 2 "$sent" "new key alerts again" )
+
+t "upstream commits"
+UP="$TMP/upstream-app"; git init -q -b version-15 "$UP"
+gc() { git -C "$1" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "$2"; }
+gc "$UP" one
+UB="$TMP/ubench"; mkdir -p "$UB/apps" "$UB/sites"; printf 'frappe\nmyapp\ngone\n' >"$UB/sites/apps.txt"
+git clone -q "$UP" "$UB/apps/frappe" && git -C "$UB/apps/frappe" remote rename origin upstream
+git clone -q "$UP" "$UB/apps/myapp"
+git init -q -b main "$UB/apps/gone" && gc "$UB/apps/gone" init && git -C "$UB/apps/gone" remote add upstream "$TMP/does-not-exist"
+eq '' "$(app_new_commits "$UB" frappe)" "up to date"
+gc "$UP" two; gc "$UP" three
+read -r a br n _ <<<"$(app_new_commits "$UB" frappe)"
+eq "frappe version-15 2" "$a $br $n" "two new commits, remote 'upstream'"
+read -r a br n _ <<<"$(app_new_commits "$UB" myapp)"
+eq "myapp 2" "$a $n" "tracking remote 'origin'"
+gc "$UB/apps/myapp" local-only
+git -C "$UB/apps/myapp" merge -q --ff-only FETCH_HEAD 2>/dev/null || git -C "$UB/apps/myapp" -c user.email=t@t -c user.name=t merge -q FETCH_HEAD -m m
+eq '' "$(app_new_commits "$UB" myapp)" "local commits ahead of upstream are not updates"
+app_new_commits "$UB" gone >/dev/null; eq 2 "$?" "unreachable remote"
+eq "frappe gone" "$(bench_new_commits "$UB" | awk '{print $1}' | paste -sd' ')" "bench-wide list"
+eq "?" "$(bench_new_commits "$UB" | awk '$1 == "gone" {print $3}')" "unreachable app is marked"
 
 t "WSL drive mounts"
 cat >"$TMP/mounts" <<'MOUNTS'
@@ -905,6 +1030,140 @@ STUB
 	eq 4 "$(bc_get "$CF" background_workers)" "menu changed the value"
 	rm -rf "$FB2"
 fi
+
+# End-to-end runs of ops.sh verify / updates / auto-update / schedule against a fake bench, with
+# stub bench, curl (webhook), crontab and pgrep. Normal user only, like install-app above.
+t "ops.sh verify, updates and schedule on a fake bench"
+if [[ "$(id -u)" -eq 0 ]]; then
+	echo "SKIP [$CURRENT] run as a normal user to test this (the scripts refuse root)" >&2
+else
+	OB="$TMP/opsbin"; mkdir -p "$OB"
+	printf '#!/usr/bin/env bash\necho "bench $*" >>"$OPS_LOG"\n' >"$OB/bench"
+	printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"$OPS_HOOK"\n' >"$OB/curl"
+	cat >"$OB/crontab" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -l ]]; then cat "$OPS_CRON" 2>/dev/null; else cat >"$OPS_CRON.new" && mv "$OPS_CRON.new" "$OPS_CRON"; fi
+STUB
+	printf '#!/usr/bin/env bash\nexit 0\n' >"$OB/pgrep"; cp "$OB/pgrep" "$OB/rclone"
+	chmod +x "$OB"/*
+	FB="$TMP/opsbench"; mkdir -p "$FB/apps" "$FB/sites/one.localhost"
+	echo '{}' >"$FB/sites/one.localhost/site_config.json"; echo frappe >"$FB/sites/apps.txt"
+	git clone -q "$UP" "$FB/apps/frappe"
+	export OPS_LOG="$TMP/ops-bench.log" OPS_HOOK="$TMP/ops-hook.log" OPS_CRON="$TMP/ops-cron"
+	ops() { PATH="$OB:$PATH" BENCH_PATH="$FB" BACKUP_DIR="$TMP/opsbk" NOTIFY_WEBHOOK=https://hook.example/x \
+		DB_ROOT_PASSWORD='' FSS_GUARD=0 FSS_UI=plain ASSUME_DEFAULTS=1 bash "$ROOT/ops.sh" "$@" </dev/null 2>&1; }
+	mkdir -p "$TMP/opsbk/one.localhost"
+	cp "$VB/$old-s1-database.sql.gz" "$TMP/opsbk/one.localhost/$old-one.localhost-database.sql.gz"
+	cp "$VB/$new-s1-database.sql.gz" "$TMP/opsbk/one.localhost/$new-one.localhost-database.sql.gz"
+
+	: >"$OPS_HOOK"
+	out=$(ops verify --no-restore --notify); rc=$?
+	eq 0 "$rc" "good backups: exit status ($out)"
+	[[ -s "$OPS_HOOK" ]] && bad "alerted although the backups are fine: $(cat "$OPS_HOOK")" || ok
+	truncate -s 3000 "$TMP/opsbk/one.localhost/$new-one.localhost-database.sql.gz"
+	out=$(ops verify --no-restore --notify); rc=$?
+	eq 2 "$rc" "broken backup: exit status"
+	grep -q 'exist but are broken' "$OPS_HOOK" && ok || bad "broken backup alert: $(cat "$OPS_HOOK")"
+	out=$(ops status); [[ "$out" == *"backup check"*"not a valid gzip"* ]] && ok || bad "status shows the failed check: $out"
+	out=$(ops verify --notify); rc=$?
+	[[ "$out" == *"restore test skipped"* ]] && ok || bad "no root password: restore skipped ($out)"
+
+	: >"$OPS_HOOK"
+	out=$(ops updates --notify); rc=$?
+	eq 0 "$rc" "updates: exit status ($out)"
+	[[ "$out" == *"Every app is up to date"* ]] && ok || bad "up to date: $out"
+	gc "$UP" four
+	ops updates --notify >/dev/null; ops updates --notify >/dev/null
+	eq 1 "$(grep -c 'Updates available' "$OPS_HOOK")" "one alert for the same new commits"
+	grep -q 'frappe (1 new on version-15)' "$OPS_HOOK" && ok || bad "alert names the app: $(cat "$OPS_HOOK")"
+	git -C "$FB/apps/frappe" pull -q 2>/dev/null
+	out=$(ops auto-update); rc=$?
+	[[ $rc -eq 0 && "$out" == *"nothing to do"* ]] && ok || bad "auto-update without new commits does nothing: $out"
+
+	: >"$OPS_CRON"
+	out=$(OFFSITE_REMOTE=r: ops schedule --verify-at 'sat 05:15' --updates auto --update-at 'sun 03:00'); rc=$?
+	eq 0 "$rc" "schedule: exit status ($out)"
+	grep -q "^15 5 \* \* 6 .*ops.sh verify --notify.*# frappe-ops:verify:$FB\$" "$OPS_CRON" && ok || bad "verify job: $(cat "$OPS_CRON")"
+	grep -q "^0 3 \* \* 0 .*ops.sh auto-update .*# frappe-ops:updates:$FB\$" "$OPS_CRON" && ok || bad "update job: $(cat "$OPS_CRON")"
+	OFFSITE_REMOTE=r: ops schedule --no-verify --updates notify --update-at 'daily 07:00' >/dev/null
+	grep -q 'frappe-ops:verify:' "$OPS_CRON" && bad "--no-verify keeps the job" || ok
+	grep -q "^0 7 \* \* \* .*ops.sh updates --notify.*# frappe-ops:updates:$FB\$" "$OPS_CRON" && ok || bad "notify replaces auto: $(cat "$OPS_CRON")"
+	eq 1 "$(grep -c 'frappe-ops:updates:' "$OPS_CRON")" "one update job"
+	out=$(ops schedule --updates sometimes); [[ "$out" == *"none, notify or auto"* ]] && ok || bad "bad --updates value: $out"
+	ops schedule --remove >/dev/null
+	eq 0 "$(grep -c frappe-ops "$OPS_CRON")" "--remove clears every job"
+fi
+
+# --------------------------------------------------------------------------
+t "multibench: ports and names between benches"
+# Last block: it replaces a few helpers (bench, run, bc_port_in_use, bench_is_production) with stubs.
+{
+	# Benches under $HOME; nothing else listens; "production" is decided by a marker file.
+	mkb() { # mkb <dir> <web> <socketio> <queue> <cache> [site...]
+		local d=$1 w=$2 so=$3 q=$4 c=$5 s; shift 5
+		mkdir -p "$d/apps/frappe" "$d/sites" "$d/config"
+		printf '{"webserver_port": %s, "socketio_port": %s, "file_watcher_port": 6787, "redis_queue": "redis://127.0.0.1:%s", "redis_cache": "redis://127.0.0.1:%s"}\n' "$w" "$so" "$q" "$c" >"$d/sites/common_site_config.json"
+		for s in "$@"; do mkdir -p "$d/sites/$s"; echo '{}' >"$d/sites/$s/site_config.json"; done
+	}
+	bench_is_production() { [[ -e "$1/.prod" ]]; }
+	# Only the test's benches, not real ones in /home/*.
+	find_benches() { local d; for d in "$HOME"/*; do is_bench_dir "$d" && printf '%s\n' "$d"; done; return 0; }
+	LISTEN=" "
+	bc_port_in_use() { [[ "$LISTEN" == *" $1 "* ]]; }
+	bench() { echo "$*" >>"$TMP/mb-bench.log"; }
+	run() { "$@"; }
+
+	A=$HOME/mb-a B=$HOME/mb-b
+	mkb "$A" 8000 9000 11000 13000 erp.example.com
+	mkb "$B" 8000 9000 11000 13000
+	ensure_free_bench_ports "$B" 2>/dev/null
+	MBF=$(bc_common_file "$B")
+	eq 8001 "$(bc_get "$MBF" webserver_port)" "web port moved past bench A"
+	eq 9001 "$(bc_get "$MBF" socketio_port)" "socket.io port moved"
+	eq 6788 "$(bc_get "$MBF" file_watcher_port)" "file watcher moved"
+	eq redis://127.0.0.1:11001 "$(bc_get "$MBF" redis_queue)" "redis queue moved"
+	eq redis://127.0.0.1:13001 "$(bc_get "$MBF" redis_cache)" "redis cache moved"
+	grep -qx 'setup redis' "$TMP/mb-bench.log" && ok || bad "redis config regenerated"
+
+	# Nothing to change: no bench calls.
+	: >"$TMP/mb-bench.log"
+	ensure_free_bench_ports "$B" 2>/dev/null
+	[[ -s "$TMP/mb-bench.log" ]] && bad "second run changes nothing" || ok
+
+	# Another program on the next port is skipped too, and a production bench's nginx port counts.
+	C=$HOME/mb-c
+	mkb "$C" 8001 9002 11002 13002
+	LISTEN=" 8002 "
+	touch "$A/.prod"; printf 'server {\n\tlisten 8003;\n\tlisten 80;\n}\n' >"$A/config/nginx.conf"
+	ensure_free_bench_ports "$C" 2>/dev/null
+	eq 8004 "$(bc_get "$(bc_common_file "$C")" webserver_port)" "skips B (8001), a listener (8002) and A's nginx (8003)"
+	eq "80 8003" "$(mb_nginx_ports "$A" | tr '\n' ' ' | sed 's/ $//')" "nginx ports of A"
+	LISTEN=" "
+
+	# Host names: a production bench's sites and custom domains are taken.
+	echo '{"domains": ["shop.example.com", {"domain": "x.example.com"}]}' >"$A/sites/erp.example.com/site_config.json"
+	eq "$A" "$(mb_name_owner "$B" erp.example.com)" "site name served by A"
+	eq "$A" "$(mb_name_owner "$B" SHOP.example.com)" "custom domain served by A (any case)"
+	eq "$A" "$(mb_name_owner "$B" x.example.com)" "domain given as an object"
+	mb_name_owner "$B" new.example.com >/dev/null && bad "new name is free" || ok
+	mb_name_owner "$A" erp.example.com >/dev/null && bad "a bench does not clash with itself" || ok
+	fails valid_site_name_on_server erp.example.com "$B"
+	valid_site_name_on_server new.example.com "$B" >/dev/null && ok || bad "free name accepted"
+	rm "$A/.prod"
+	mb_name_owner "$B" erp.example.com >/dev/null && bad "development benches do not serve names" || ok
+	touch "$A/.prod"
+	eq "$A" "$(mb_port80_owner "$B")" "A has port 80"
+
+	# Sites served by port: a site on a port another bench uses gets a free one.
+	touch "$B/.prod"
+	mkdir -p "$B/sites/two.example.com"; echo '{}' >"$B/sites/two.example.com/site_config.json"
+	printf 'upstream x {}\nserver {\n\tlisten 80;\n\tserver_name\n\t\tone;\n\tlocation / { proxy_set_header X-Frappe-Site-Name one; }\n}\nserver {\n\tlisten 8003;\n\tlisten [::]:8003;\n\tlocation / { proxy_set_header X-Frappe-Site-Name two.example.com; }\n}\n' >"$B/config/nginx.conf"
+	eq "80 one|8003 two.example.com" "$(mb_nginx_site_ports "$B/config/nginx.conf" | paste -sd'|')" "site ports read from nginx.conf"
+	fix_nginx_port_clashes "$B" 2>/dev/null && ok || bad "a clash was fixed"
+	eq 8005 "$(bc_get "$(bc_site_file "$B" two.example.com)" nginx_port)" "two.example.com moved off A's 8003 (8004 is C's web port)"
+	echo '{"webserver_port": 8001, "dns_multitenant": true}' >"$B/sites/common_site_config.json"
+	fix_nginx_port_clashes "$B" 2>/dev/null && bad "DNS multitenant benches are left alone" || ok
+}
 
 # --------------------------------------------------------------------------
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"

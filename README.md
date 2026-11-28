@@ -19,7 +19,7 @@ main menu. The questions appear as dialog boxes (arrow keys, Space to tick, Ente
 | `update-bench.sh` | Updates an existing bench and **all** of its sites, or upgrades it to a new Frappe major version |
 | `manage-sites.sh` | Create, migrate, back up, restore and remove sites; install or uninstall apps; get new apps; copy a site to staging; set the default site; HTTPS / developer mode; start a custom app |
 | `bench-config.sh` | View and change bench settings (workers, ports, developer mode, maintenance mode, Redis, nginx), bench-wide or per site, and restart when needed |
-| `ops.sh` | Production operations: scheduled backups with retention and encrypted offsite copies, restore (also from another server), rollback of a failed update, health checks with alerts, firewall/fail2ban/MariaDB tuning, custom domains and certificate renewal |
+| `ops.sh` | Production operations: scheduled backups with retention and encrypted offsite copies, restore (also from another server), weekly test restores of the newest backups, update alerts or unattended updates in a maintenance window, rollback of a failed update, health checks with alerts, firewall/fail2ban/MariaDB tuning, custom domains and certificate renewal |
 | `get.sh` | The one-line installer above |
 
 ## Supported systems
@@ -330,6 +330,9 @@ without restarting or reloading a production bench. `./bench-config.sh --help` l
 ./ops.sh schedule             # automatic backups, offsite copies, alerts
 ./ops.sh restore              # restore a site from a local or offsite backup
 ./ops.sh rollback             # undo an update
+./ops.sh verify               # check the newest backups and test-restore them into a throwaway site
+./ops.sh updates              # apps with new upstream commits
+./ops.sh auto-update          # update unattended if there is anything new (for a maintenance window)
 ./ops.sh secure               # firewall, fail2ban, swap, security updates, MariaDB tuning
 ./ops.sh domain | ssl         # custom domains, certificate expiry and renewal
 ```
@@ -361,6 +364,27 @@ With a webhook (Slack, Discord, Mattermost) set in `schedule`, it can run every 
 when something breaks and when it recovers (repeated every 6 hours while it stays broken). Backup
 failures and failed updates are alerted too.
 
+**Backup check.** Backups that exist but cannot be restored are found by `verify`, which looks at the
+newest set of every site: each file must be a complete gzip/tar/JSON file, the database dump must
+contain Frappe's tables, be at least `VERIFY_MIN_DB_KB` (20) KB and not shrink below
+`VERIFY_SHRINK_PCT` (50) % of the previous dump. Then the set (database and files) is restored into a
+throwaway site `fss-verify-<time>.localhost`, with the scheduler paused, emails muted and maintenance
+mode on so the restored data never sends anything; the check passes when Frappe can read it and it has
+(nearly) as many tables as the live site, and the site is dropped again, also when the run is
+interrupted. The test restore needs the MariaDB root password: `DB_ROOT_PASSWORD`, the one `install.sh`
+generated, or the one `schedule` saves in `~/.frappe-credentials/<bench>-ops.txt` (mode 600); without
+it only the files are checked. `schedule` offers it as a weekly job (`--verify-at 'sun 04:30'`), which
+alerts the webhook when a backup is broken and when the backups check out again; `status` shows the
+result of the last check. `--no-restore` checks only the files, `--site` one site.
+
+**Updates.** `updates` fetches each app's branch and lists apps with new upstream commits. `schedule`
+can either check daily and alert the webhook once per batch of new commits (`--updates notify`), or
+install updates unattended in a weekly maintenance window (`--updates auto --update-at 'sun 03:00'`).
+The unattended job runs only when there is something new and runs `update-bench.sh --yes --action
+update`, which takes a restore point first and rolls back automatically if the update or the health
+check afterwards fails. It sends one alert saying whether the update worked, failed and was rolled back,
+or needs `./ops.sh rollback`. Logs go to `~/frappe-backups/<bench>/update.log`.
+
 **Secure.** One step at a time, each with a question: ufw allowing only SSH (the port you are
 connected on is always kept open), HTTP and HTTPS; fail2ban for SSH; unattended security updates
 (Debian/Ubuntu); a swap file on small machines plus `vm.overcommit_memory=1` for Redis; MariaDB sized
@@ -376,6 +400,27 @@ environment win over the file, for example
 `BENCH_PATH=~/frappe-bench BACKUP_KEEP_DAYS=30 ./ops.sh backup --no-offsite`.
 The cron jobs run the scripts from where they are, so keep this folder in place (or run `schedule`
 again after moving it).
+
+## Several benches on one machine
+
+Run `install.sh` again to add another bench (for example a second Frappe version, or a staging copy
+next to production). Each bench gets its own ports, Redis, supervisor programs and nginx config.
+
+- **Ports.** `bench init` gives a new bench the next ports after the benches in the same folder. Right
+  after `bench init` the installer also checks the benches of other Linux users, the ports nginx uses
+  for production benches, and any other program listening, and moves a port that is taken to the next
+  free one (web server, socket.io, file watcher, Redis cache and queue). The main menu shows each
+  bench's web port.
+- **Host names.** nginx sends a host name to one bench only, so a production site name (or custom
+  domain) that another production bench already serves is refused, in `install.sh`,
+  `manage-sites.sh` and `ops.sh domain`.
+- **Port 80.** Two production benches can both serve port 80: nginx picks the bench by the name in the
+  address. Opening a site by IP address then reaches only one of them, so the installer leaves out
+  the IP links when another bench has port 80. DNS multitenancy is recommended for every bench.
+- **Sites served by port** (no DNS multitenancy). Every site after the first gets its own port
+  (8001, 8002, ...). When that port is already used by another bench or by one of this bench's own
+  services, the site is moved to the next free port (`nginx_port` in its `site_config.json`), and
+  `manage-sites.sh` lists which port each site is on after a change.
 
 ## Unattended installs
 
@@ -408,6 +453,9 @@ given passwordless sudo only while the installer runs.
 `./update-bench.sh --yes --action update ~/frappe-bench`. Other variables: `BENCH_PATH` (bench used by
 the update/site/ops scripts), `FSS_LOG_DIR`, `FSS_AUTO_ROLLBACK=0`, `NO_COLOR=1`. For `ops.sh schedule`:
 `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `OFFSITE_CRYPT_PASSWORD`.
+`ops.sh schedule` also takes `--verify-at 'DAY HH:MM'` or `--no-verify`, `--updates none|notify|auto` and
+`--update-at 'DAY HH:MM'` (DAY is `sun`..`sat` or `daily`), so with `ASSUME_DEFAULTS=1` it needs no
+questions: `ASSUME_DEFAULTS=1 DB_ROOT_PASSWORD='…' ./ops.sh schedule --updates auto --update-at 'sun 03:00'`.
 
 ## Re-running and resuming
 
@@ -449,14 +497,15 @@ install.sh          new bench
 update-bench.sh     update / upgrade a bench
 manage-sites.sh     site management
 bench-config.sh     bench settings (common_site_config.json / site_config.json)
-ops.sh              backups, restore, rollback, health checks, hardening, domains
+ops.sh              backups, backup checks, restore, rollback, updates, health checks, hardening, domains
 lib/common.sh       prompts, OS detection, services, bench helpers
 lib/ui.sh           dialog boxes (whiptail/dialog) with plain fallback, validation, passwords, progress, summary box
 lib/preflight.sh    system checks (memory, disk, ports, network, DNS) and swap file
 lib/prereqs.sh      packages, MariaDB, wkhtmltopdf, uv/Python, nvm/Node, bench, nginx/supervisor
 lib/benchconfig.sh  known bench settings, reading/writing the config JSON, value checks
+lib/multibench.sh   ports and host names that must not clash between benches
 lib/apps.sh         official app catalog, dependencies, branch matching
-lib/ops.sh          backup sets, offsite (rclone), restore points and rollback, health checks, cron
+lib/ops.sh          backup sets and checks, offsite (rclone), restore points and rollback, upstream commits, health checks, cron
 lib/unattended.sh   preset answers (flags / answers file) and resumable steps
 lib/resources.sh    disk/memory watchdog, Windows drive checks and other WSL helpers
 examples/           sample answers file for unattended installs
@@ -532,7 +581,7 @@ Older WSL versions can compact the disk with `Optimize-VHD` (Hyper-V) or `diskpa
 | `bench build` is killed / runs out of memory | add swap (the installer offers it when RAM < 4 GB) or more RAM; on WSL set `memory` and `swap` in `.wslconfig` (see [WSL](#wsl)) |
 | "Safety stop" | the disk (on WSL the Windows drive) or memory ran low, or a command printed endlessly; the message says which. Free space, then run the same command again (see [Safety limits](#safety-limits)) |
 | WSL filled C: | see [WSL](#wsl): clean caches, then `wsl --manage <distro> --set-sparse true` |
-| `bench start` says a port is in use | another bench or service uses 8000/9000/11000/13000; `./frappe-setup.sh check` shows which, and `./bench-config.sh` changes the bench's ports |
+| `bench start` says a port is in use | another bench or service uses one of the bench's ports; `./frappe-setup.sh` lists each bench's web port, `./frappe-setup.sh check` shows what listens, and `./bench-config.sh` changes the bench's ports (see [Several benches](#several-benches-on-one-machine)) |
 | Let's Encrypt fails | the domain must resolve to this server and ports 80/443 must be open; retry from `manage-sites.sh` → https |
 
 ## Notes

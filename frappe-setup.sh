@@ -47,13 +47,14 @@ esac
 
 # Status of the benches already on this machine, shown above the menu.
 bench_summary() {
-	local b mode n out='' major
+	local b mode n out='' major port
 	while IFS= read -r b; do
 		[[ -z "$b" ]] && continue
 		mode=development; bench_is_production "$b" && mode=production
 		n=$(bench_sites "$b" | grep -c . || true)
 		major=$(frappe_major_of_bench "$b" 2>/dev/null || true)
-		out+=$(printf '   %-34s Frappe %-8s %-12s %s site(s)' "${b/#$HOME/\~}" "${major:-?}" "$mode" "$n")$'\n'
+		port=$(grep -oE '"webserver_port"[[:space:]]*:[[:space:]]*[0-9]+' "$b/sites/common_site_config.json" 2>/dev/null | grep -oE '[0-9]+$' || true)
+		out+=$(printf '   %-34s Frappe %-8s %-12s port %-6s %s site(s)' "${b/#$HOME/\~}" "${major:-?}" "$mode" "${port:-8000}" "$n")$'\n'
 	done < <(find_benches)
 	printf '%s' "${out%$'\n'}"
 }
