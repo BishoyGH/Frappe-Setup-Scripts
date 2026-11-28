@@ -356,6 +356,12 @@ echo 'v20.1.0' >"$TMP/nb/.nvmrc"
 eq 20 "$(bench_node_major "$TMP/nb")" "full version in .nvmrc"
 unset -f node
 
+t "strip_sql_definers"
+eq '/*!50003 CREATE*/ /*!50003 TRIGGER t BEFORE INSERT ON `x` FOR EACH ROW' \
+	"$(echo '/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER t BEFORE INSERT ON `x` FOR EACH ROW' | strip_sql_definers)" "trigger"
+eq '/*!50013 SQL SECURITY DEFINER */' "$(echo '/*!50013 DEFINER=`root`@`%` SQL SECURITY DEFINER */' | strip_sql_definers)" "view"
+eq "INSERT INTO \`t\` VALUES ('DEFINER=\`a\`@\`b\`');" "$(echo "INSERT INTO \`t\` VALUES ('DEFINER=\`a\`@\`b\`');" | strip_sql_definers)" "data untouched"
+
 t "update-bench.sh argument handling"
 fails bash "$ROOT/update-bench.sh" --to
 fails bash "$ROOT/update-bench.sh" --action update --to version-16

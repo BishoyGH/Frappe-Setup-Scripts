@@ -178,6 +178,21 @@ run_bench_update() {
 	with_bench "$BENCH" update "$@" || update_failed "bench update"
 }
 
+# switch_app_branch <app> <branch>: check out <branch> of an app from its upstream remote (or origin).
+# Shallow clones (bench's default) stay shallow: only the new branch tip is fetched.
+switch_app_branch() {
+	local app=$1 branch=$2 d="$BENCH/apps/$1" remote=upstream
+	local -a depth=()
+	git -C "$d" remote get-url upstream >/dev/null 2>&1 || remote=origin
+	[[ "$(git -C "$d" rev-parse --is-shallow-repository 2>/dev/null)" == true ]] && depth=(--depth 1)
+	info "$app: switching to $branch ($remote)"
+	git -C "$d" remote set-branches --add "$remote" "$branch" || return 1
+	run git -C "$d" fetch -q "${depth[@]}" "$remote" "+refs/heads/$branch:refs/remotes/$remote/$branch" || return 1
+	# Local changes were stashed or discarded by check_dirty; -f also replaces untracked build files.
+	run git -C "$d" checkout -q -f -B "$branch" "$remote/$branch" || return 1
+	git -C "$d" branch -q --set-upstream-to "$remote/$branch" "$branch" 2>/dev/null || true
+}
+
 do_upgrade() {
 	local current target major py node a branch url
 	current=$(frappe_major_of_bench "$BENCH")
@@ -243,16 +258,13 @@ do_upgrade() {
 	fi
 
 	header "Switching branches"
-	# Group apps by target branch: bench switch-to-branch takes one branch per call.
-	declare -A BY_BRANCH=()
+	# Only the code is switched here. `bench switch-to-branch --upgrade` would also reinstall every app
+	# into the current Python env, which fails when the new version needs a newer Python (v16 needs
+	# 3.14); the env is rebuilt next and `bench update` installs the requirements afterwards.
 	for a in "${APPS[@]}"; do
 		branch=${NEW_BRANCH[$a]}
 		[[ -z "$branch" || "$branch" == "$(app_branch "$BENCH" "$a")" ]] && continue
-		BY_BRANCH[$branch]+="$a "
-	done
-	for branch in "${!BY_BRANCH[@]}"; do
-		# shellcheck disable=SC2086
-		with_bench "$BENCH" switch-to-branch "$branch" ${BY_BRANCH[$branch]} --upgrade || update_failed "Switching to $branch"
+		switch_app_branch "$a" "$branch" || update_failed "Switching $a to $branch"
 	done
 
 	if ((change_py)); then

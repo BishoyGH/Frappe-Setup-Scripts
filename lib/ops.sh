@@ -130,11 +130,20 @@ site_db_load() {
 		_site_sql "$SDB_NAME" -e "SET FOREIGN_KEY_CHECKS=0; $sql SET FOREIGN_KEY_CHECKS=1;" || return 1
 	fi
 	info "Loading $(basename "$dump") into $site"
+	# A dump can carry DEFINER=`root`@... on triggers and views; the site user may not create objects
+	# for another user, so they are recreated as the site user.
 	if [[ "$dump" == *.gz ]]; then
-		gzip -dc "$dump" | _site_sql "$SDB_NAME"
+		gzip -dc "$dump" | strip_sql_definers | _site_sql "$SDB_NAME"
 	else
-		_site_sql "$SDB_NAME" <"$dump"
+		strip_sql_definers <"$dump" | _site_sql "$SDB_NAME"
 	fi
+}
+
+# strip_sql_definers: remove DEFINER clauses from the version comments of a mysqldump (stdin to stdout).
+# Only lines that start with a version comment are touched, never the data rows.
+# shellcheck disable=SC2016  # the backticks are SQL, not shell
+strip_sql_definers() {
+	sed -E '/^\/\*!/{ s/\/\*!50017 DEFINER=`[^`]*`@`[^`]*`\*\/ ?//g; s/ DEFINER=`[^`]*`@`[^`]*`//g; }'
 }
 
 # --------------------------------------------------------------------------
