@@ -118,7 +118,7 @@ pf_check_ports() {
 		if [[ "$mode" == production ]]; then
 			_pf warn "$label" "In use: ${busy[*]}. nginx needs ports 80 and 443; stop the other web server first."
 		else
-			_pf warn "$label" "In use: ${busy[*]}. Another bench may be running; 'bench start' of the new bench would clash (change ports with bench set-config)."
+			_pf ok "$label" "In use: ${busy[*]}. The new bench gets the next free ports instead."
 		fi
 	else
 		_pf ok "$label" "${ports[*]} free$([[ "$mode" == production ]] && echo ' (or used by nginx)')"

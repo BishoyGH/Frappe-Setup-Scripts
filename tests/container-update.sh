@@ -10,7 +10,7 @@
 # Usage: tests/container-update.sh <development|production> [from-branch] [to-branch]
 # Expects the repository at /src. Logs go to $FSS_LOG_DIR (default /logs).
 
-set -euo pipefail
+set -Eeuo pipefail
 MODE=${1:-production}
 FROM=${2:-version-15}
 TO=${3:-version-16}
@@ -20,6 +20,8 @@ export DB_ROOT_PASSWORD=ci-db-root-pw NO_COLOR=1
 BENCH=/home/frappe/ci-bench
 if [[ "$MODE" == production ]]; then SITE=ci.example.com; else SITE=ci.localhost; fi
 
+# set -e stops silently; say which command stopped the test.
+trap 'echo "FAIL: line $LINENO: \"$BASH_COMMAND\" exited with $?" >&2' ERR
 step() { printf '\n\033[1;36m======== %s\033[0m\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -82,6 +84,7 @@ step "Upgrade to $TO with a migration that fails half-way"
 sql "CREATE TRIGGER ci_fail_migrate BEFORE INSERT ON \`tabPatch Log\` FOR EACH ROW
 	SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'CI: simulated failure during migrate'"
 rc=0; upgrade 2>&1 | tee /tmp/upgrade1.log || rc=$?
+echo "update-bench.sh exited with $rc"
 ((rc != 0)) || fail "the upgrade should have failed"
 grep -q 'CI: simulated failure during migrate' /tmp/upgrade1.log || fail "the upgrade failed, but not in the migration"
 grep -q 'Rolled back to' /tmp/upgrade1.log || fail "the automatic rollback did not finish cleanly"
