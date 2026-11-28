@@ -30,12 +30,18 @@ Options for show, set and unset:
       --no-restart     set/unset: do not restart or reload a production bench afterwards
   -y, --yes, --non-interactive   do not ask anything
 
-Settings it knows (others can be set too; numbers and true/false are stored as such):
+Settings it knows ("bench": only bench-wide, "site": only per site). Any other key can be set too:
+numbers, true/false and JSON ([..] or {..}) are stored as such, anything else as text.
 EOF
-	local k
-	while IFS= read -r k; do
-		printf '  %-30s %-11s %s\n' "$k" "$(bc_type "$k" | sed 's/^int:\([0-9]*\):\([0-9]*\)$/\1-\2/')" "$(bc_desc "$k")"
-	done < <(bc_keys)
+	local k g t
+	while IFS= read -r g; do
+		printf '\n %s\n' "$g"
+		while IFS= read -r k; do
+			t=$(bc_type "$k" | sed -e 's/^int:\([0-9]*\):\([0-9]*\)$/\1-\2/' -e 's/^enum://' -e 's/^flag$/on|off/' -e 's/^bool$/on|off/')
+			case "$(bc_scope "$k")" in bench) t+=', bench' ;; site) t+=', site' ;; esac
+			printf '  %-38s %-20s %s\n' "$k" "$t" "$(bc_desc "$k")"
+		done < <(bc_group_keys "$g")
+	done < <(bc_groups)
 	cat <<'EOF'
 
 Examples:
@@ -80,8 +86,10 @@ case "${1:-}" in
 				_k=${_p%%=*}
 			fi
 			_msg=$(valid_config_key "$_k") || die "$_k: $_msg"
-			if [[ -n "$SITE_ARG" && "$(bc_scope "$_k")" == bench ]]; then
-				die "$_k is a bench-wide setting; leave out --site."
+			if ! bc_in_scope "$_k" "$SITE_ARG"; then
+				if [[ -n "$SITE_ARG" ]]; then die "$_k is a bench-wide setting; leave out --site."
+				else die "$_k is a setting of one site; add --site NAME."
+				fi
 			fi
 		done
 		if [[ "${ASSUME_DEFAULTS:-0}" == 1 && -z "${BENCH_PATH:-}" ]] && (( $(find_benches | grep -c . || true) > 1 )); then
@@ -107,6 +115,8 @@ if [[ -n "$SITE_ARG" ]]; then
 	[[ -f "$(bc_site_file "$BENCH" "$SITE_ARG")" ]] || die "No site named $SITE_ARG in $BENCH. Sites: $(bench_sites "$BENCH" | tr '\n' ' ')"
 fi
 SITE=$SITE_ARG
+bc_cache "$COMMON"
+[[ -z "$SITE" ]] || bc_cache "$(bc_site_file "$BENCH" "$SITE")"
 
 b() { with_bench "$BENCH" "$@"; }
 target_file() { if [[ -n "$SITE" ]]; then bc_site_file "$BENCH" "$SITE"; else printf '%s\n' "$COMMON"; fi; }
@@ -127,22 +137,34 @@ setting_line() {
 }
 
 show_settings() {
-	local k out='' v
-	local -a keys=()
-	mapfile -t keys < <(bc_keys)
-	for k in "${keys[@]}"; do
-		[[ -n "$SITE" && "$(bc_scope "$k")" == bench ]] && continue
-		out+=$(printf '   %-30s %s' "$k" "$(setting_line "$k")")$'\n'
-	done
+	local k g out='' v lines
+	while IFS= read -r g; do
+		lines=''
+		while IFS= read -r k; do
+			bc_in_scope "$k" "$SITE" || continue
+			lines+=$(printf '   %-38s %s' "$k" "$(setting_line "$k")")$'\n'
+		done < <(bc_group_keys "$g")
+		[[ -n "$lines" ]] && out+=" $g"$'\n'"$lines"
+	done < <(bc_groups)
 	if ((SHOW_ALL)); then
 		local extra=''
 		while IFS=$'\t' read -r k v; do
 			bc_known "$k" && continue
-			extra+=$(printf '   %-30s %s' "$k" "$(bc_display "$k" "$v")")$'\n'
+			extra+=$(printf '   %-38s %s' "$k" "$(bc_display "$k" "$v")")$'\n'
 		done < <(bc_read "$(target_file)")
-		[[ -n "$extra" ]] && out+=$'\n'"   Other keys in $(basename "$(target_file)"):"$'\n'"$extra"
+		[[ -n "$extra" ]] && out+=" Other keys in $(basename "$(target_file)")"$'\n'"$extra"
 	fi
 	ui_details "Settings of $BENCH ($(where_label)$( ((PROD)) && echo ', production' || echo ', development')):"$'\n'"${out%$'\n'}"
+}
+
+# show_changed: only the settings that differ from the default (what the menu starts with).
+show_changed() {
+	local k v out=''
+	while IFS=$'\t' read -r k v; do
+		bc_known "$k" && ! bc_in_scope "$k" "$SITE" && continue
+		out+=$(printf '   %-38s %s' "$k" "$(bc_display "$k" "$v")")$'\n'
+	done < <(bc_read "$(target_file)")
+	ui_details "Set in $(target_file) ($(where_label)$( ((PROD)) && echo ', production' || echo ', development')):"$'\n'"${out:-   (nothing)}"
 }
 
 # --------------------------------------------------------------------------
@@ -153,10 +175,13 @@ CHANGED=()   # keys changed, for the summary
 
 # change_setting <key> <value|--delete>: validate, save, remember what has to be reloaded.
 change_setting() {
-	local key=$1 value=$2 file old new_json msg
+	local key=$1 value=$2 file old new_json msg risk
 	file=$(target_file)
-	if [[ -n "$SITE" && "$(bc_scope "$key")" == bench ]]; then
-		warn "$key is a bench-wide setting; it cannot be set for one site."; return 1
+	if ! bc_in_scope "$key" "$SITE"; then
+		if [[ -n "$SITE" ]]; then warn "$key is a bench-wide setting; it cannot be set for one site."
+		else warn "$key is a setting of one site; pick a site first (--site NAME)."
+		fi
+		return 1
 	fi
 	old=$(bc_get "$file" "$key" || true)
 	if [[ "$value" == --delete ]]; then
@@ -173,6 +198,7 @@ change_setting() {
 		if [[ "$key" == developer_mode && "$new_json" == 1 ]] && ((PROD)); then
 			warn "Developer mode is meant for development; on a live server it shows tracebacks and allows DocType edits."
 		fi
+		risk=$(bc_risk "$key") && warn "$risk"
 		bc_write "$file" "$key" "$new_json" || { warn "Could not write $file."; return 1; }
 		success "$key: $(bc_display "$key" "$old") -> $(bc_display "$key" "$(bc_get "$file" "$key")") ($(where_label))"
 	fi
@@ -208,14 +234,42 @@ edit_setting() {
 				ask_yes_no "Turn it off anyway?" n || return 0
 			fi
 			;;
+		enum:*)
+			local -a vals=()
+			local i def=1
+			IFS='/' read -r -a vals <<<"${type#enum:}"
+			for i in "${!vals[@]}"; do [[ "${vals[$i]}" == "${cur:-$(bc_default "$key")}" ]] && def=$((i + 1)); done
+			choose new "$key ($(where_label))" "$def" "${vals[@]}"
+			;;
+		secret)
+			ask_secret new "New $key ($(where_label))" yes
+			;;
 		*)
 			v=$cur
 			[[ "$where" == default ]] && v=$(bc_default "$key")
-			bc_is_secret "$key" && v=''
+			case "$type" in list|json) ui_details "Type values separated by commas, or JSON." ;; esac
 			ask_valid new "New value of $key ($(where_label))" "$v" _prompt_valid "$key"
 			;;
 	esac
+	local risk
+	if risk=$(bc_risk "$key"); then
+		warn "$risk"
+		ask_yes_no "Change $key anyway?" n || return 0
+	fi
 	change_setting "$key" "$new"
+}
+
+# bc_risk <key>: a warning for settings that can break a site when changed.
+bc_risk() {
+	case "$1" in
+		db_name|db_user|db_password|db_type|db_host|db_port|db_socket)
+			echo "$1 must match the database server; a wrong value makes the site unreachable." ;;
+		encryption_key) echo "Passwords stored with the old encryption key can no longer be read." ;;
+		ignore_csrf) echo "Turning off CSRF protection lets other websites act as logged-in users." ;;
+		frappe_user) echo "frappe_user must be the Linux user that owns the bench; bench setup uses it." ;;
+		allow_cors) echo "Allowing other origins lets their pages call this site's API with users' sessions." ;;
+		*) return 1 ;;
+	esac
 }
 
 # other_key: set or remove a key that is not in the list.
@@ -223,7 +277,7 @@ other_key() {
 	local key new
 	ask_valid key "Setting name (as in $(basename "$(target_file)"))" "" valid_config_key
 	if bc_known "$key"; then edit_setting "$key"; return; fi
-	ask_optional new "Value of $key (numbers and true/false are stored as such; empty removes it)" "$(bc_get "$(target_file)" "$key" || true)"
+	ask_optional new "Value of $key (numbers, true/false and JSON are stored as such; empty removes it)" "$(bc_get "$(target_file)" "$key" || true)"
 	if [[ -z "$new" ]]; then change_setting "$key" --delete; else change_setting "$key" "$new"; fi
 }
 
@@ -316,26 +370,56 @@ esac
 # --------------------------------------------------------------------------
 # Menu
 # --------------------------------------------------------------------------
+# group_menu <group>: the settings of one group, until "back".
+group_menu() {
+	local g=$1 k pick
+	local -a gopts=()
+	while true; do
+		gopts=()
+		while IFS= read -r k; do
+			bc_in_scope "$k" "$SITE" && gopts+=("$k|$(setting_line "$k")")
+		done < <(bc_group_keys "$g")
+		gopts+=("back|Back to the groups")
+		echo >&2
+		choose pick "$g: which setting? ($(where_label))" 1 "${gopts[@]}"
+		[[ "$pick" == back ]] && return 0
+		edit_setting "$pick" || true
+		[[ "${ASSUME_DEFAULTS:-0}" == 1 ]] && return 0
+	done
+}
+
+# group_summary <group>: "N settings, M set here" for the group menu line.
+group_summary() {
+	local k n=0 set=0 file
+	file=$(target_file)
+	while IFS= read -r k; do
+		bc_in_scope "$k" "$SITE" || continue
+		n=$((n + 1))
+		bc_get "$file" "$k" >/dev/null && set=$((set + 1))
+	done < <(bc_group_keys "$1")
+	((n)) || return 1
+	if ((set)); then printf '%d settings, %d set' "$n" "$set"; else printf '%d settings' "$n"; fi
+}
+
 header "Bench settings"
-show_settings
+show_changed
 while true; do
 	echo >&2
-	opts=()
-	while IFS= read -r k; do
-		[[ -n "$SITE" && "$(bc_scope "$k")" == bench ]] && continue
-		opts+=("$k|$(setting_line "$k")")
-	done < <(bc_keys)
-	opts+=("other|Another setting (any key)" "reset|Remove a setting (back to its default)" "showall|Show every key in $(basename "$(target_file)")")
+	opts=() groups=()
+	while IFS= read -r g; do
+		if sum=$(group_summary "$g"); then groups+=("$g"); opts+=("g${#groups[@]}|$g ($sum)"); fi
+	done < <(bc_groups)
+	opts+=("other|Another setting (any key)" "reset|Remove a setting (back to its default)" "show|Show every setting with its value")
 	if [[ -n "$SITE" ]]; then opts+=("scope|Switch to bench-wide settings")
 	else opts+=("scope|Switch to one site's settings (overrides the bench-wide ones)")
 	fi
 	((${#PENDING[@]})) && opts+=("apply|Apply the changes now (${CHANGED[*]})")
 	opts+=("quit|Exit")
-	choose ACTION "Which setting? ($(where_label), bench: $BENCH)" 1 "${opts[@]}"
+	choose ACTION "What do you want to change? ($(where_label), bench: $BENCH)" 1 "${opts[@]}"
 	case "$ACTION" in
 		quit) break ;;
 		apply) apply_pending; CHANGED=() ;;
-		showall) SHOW_ALL=1 show_settings ;;
+		show) SHOW_ALL=1 show_settings ;;
 		reset) reset_setting || true ;;
 		other) other_key || true ;;
 		scope)
@@ -346,9 +430,10 @@ while true; do
 				elif ((${#_sites[@]} == 1)); then SITE=${_sites[0]}
 				else choose SITE "Which site?" 1 "${_sites[@]}"
 				fi
+				[[ -z "$SITE" ]] || bc_cache "$(bc_site_file "$BENCH" "$SITE")"
 			fi
-			show_settings ;;
-		*) edit_setting "$ACTION" || true ;;
+			show_changed ;;
+		g[0-9]*) group_menu "${groups[$((${ACTION#g} - 1))]}" ;;
 	esac
 	[[ "${ASSUME_DEFAULTS:-0}" == 1 ]] && break
 done

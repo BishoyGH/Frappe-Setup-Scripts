@@ -228,26 +228,46 @@ when there are several.
 
 ## Bench settings (`bench-config.sh`)
 
-A menu of the bench's settings with their current values: pick one, type or choose the new value, and
-it is checked before it is saved. When you leave, the changes are applied: the cache is cleared after
-developer mode changes, a production bench is restarted, and nginx and supervisor are regenerated after
-port or worker changes. In development the Procfile is regenerated after a port change and you are
-told to restart `bench start`. The same menu is under `./frappe-setup.sh` → config and
-`./manage-sites.sh` → config.
+Every setting on Frappe's [configuration page](https://docs.frappe.io/framework/user/en/basics/site_config)
+is in a menu, in groups, with its current value. Pick a group, pick a setting, then choose or type the
+new value. It is checked before it is saved. You can work on the bench-wide file
+(`common_site_config.json`) or on one site's overrides (`site_config.json`). Settings that only make
+sense in one place are only offered there: ports and workers bench-wide, database name and encryption
+key per site.
 
-| Setting | Values | Applied by |
-| --- | --- | --- |
-| `developer_mode`, `maintenance_mode`, `pause_scheduler`, `server_script_enabled`, `disable_website_cache`, `allow_tests` | on / off, bench-wide or per site | cache clear (developer mode), otherwise read on the next request |
-| `host_name` | `https://erp.example.com`, bench-wide or per site | next request |
-| `background_workers` (1-32), `gunicorn_workers` (1-64), `http_timeout` (30-3600 s) | numbers | supervisor config + restart (production) |
-| `webserver_port`, `socketio_port` | a free port from 1024, not used by this bench's other services or another bench | Procfile (development), nginx + supervisor (production) |
-| `serve_default_site`, `dns_multitenant` | on / off | nginx + supervisor (production) |
-| `redis_cache`, `redis_queue`, `redis_socketio` | `redis://host:port` | restart |
-| `restart_supervisor_on_update`, `live_reload` | on / off | nothing to restart |
+| Group | Settings |
+| --- | --- |
+| General | developer mode, maintenance mode, pause or turn off the scheduler, server scripts, `host_name`, setup wizard, tests, `install_apps`, default Administrator password |
+| Outgoing email | `mute_emails`, SMTP server, port, TLS/SSL, login and password, default sender address and name, error report address |
+| Security and sessions | multiple sessions and logins, `allow_cors`, `allowed_referrers`, CSRF, `rate_limit`, encryption keys |
+| Website, uploads and data | website, session and search caches, realtime in the browser, `max_file_size`, report and import limits, backup file age, `robots.txt`, extra desk JS/CSS, Google Analytics |
+| Workers and performance | background and gunicorn workers, `gunicorn_max_requests`, `http_timeout`, custom `workers` queues, scheduler interval |
+| Ports and web server | web, socket.io and file watcher ports, `http_port`, `socketio_backend`, `serve_default_site`, `dns_multitenant` |
+| Redis | cache, queue and socket.io URLs, Redis Sentinel for the cache and the queue |
+| Database | remote host, port or socket, TLS files, engine, name, user, password, RDS, `local_infile`, admin login |
+| Read replica | `read_from_replica` and the replica's host, name and password |
+| Logging and debugging | `logging`, request logger, `monitor`, error snapshots |
+| Bench | restart after `bench update`, release bench, live reload, `frappe_user`, `extra_config` |
 
-Any other key can be set too (choose "Another setting"); numbers and `true`/`false` are stored as such.
-"Remove a setting" deletes a key so the default (or, for a site, the bench-wide value) applies again.
-Passwords and keys are never shown.
+The checks depend on the setting:
+
+- on/off settings are a choice, and a few others pick from a list (`socketio_backend`, `db_type`)
+- numbers must be in range
+- a port must be 1024 or higher and must not be used by another port or Redis of this bench, by another bench, or by anything already listening
+- URLs, host names, email addresses and absolute paths must be well formed
+- lists take values separated by commas or a JSON array, and objects (`workers`, `rate_limit`) take JSON
+- passwords are typed hidden and never shown
+
+Changing database keys, the encryption key, CSRF, CORS or `frappe_user` asks for confirmation first,
+because a wrong value can lock you out of a site.
+
+When you leave, the changes are applied. The cache is cleared when it needs to be, and a production
+bench is restarted. nginx and supervisor are regenerated after port, worker and nginx changes. In
+development the Procfile is regenerated after a port change and you are told to restart `bench start`.
+"Another setting" sets any other key (for example the PayPal or Dropbox integration keys). Numbers,
+`true`/`false` and JSON are stored as such, anything else as text. "Remove a setting" deletes a key so
+the default (or, for a site, the bench-wide value) applies again. The same menu is under
+`./frappe-setup.sh` → config and `./manage-sites.sh` → config.
 
 Without the menu, for scripts and automation:
 

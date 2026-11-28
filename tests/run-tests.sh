@@ -575,7 +575,7 @@ eq x "$(bc_get "$CB/sites/s1.localhost/site_config.json" db_name)" "other keys k
 eq 640 "$(stat -c %a "$CB/sites/s1.localhost/site_config.json")" "file mode kept"
 bc_write "$CB/sites/s1.localhost/site_config.json" developer_mode --delete
 bc_get "$CB/sites/s1.localhost/site_config.json" developer_mode >/dev/null && bad "key not deleted" || ok
-eq "8000 13000" "$(bc_bench_ports "$CB" | awk '$2 != "socketio_port" { print $1 }' | tr '\n' ' ' | sed 's/ $//')"
+eq "8000 6787 13000" "$(bc_bench_ports "$CB" | awk '$2 != "socketio_port" { print $1 }' | tr '\n' ' ' | sed 's/ $//')"
 bc_port_in_use() { return 1; }
 valid_bench_port 8000 "$CB" webserver_port >/dev/null && ok || bad "own port is fine"
 msg=$(valid_bench_port 13000 "$CB" socketio_port) && bad "redis port accepted" || ok
@@ -588,6 +588,67 @@ unset -f bc_port_in_use
 # shellcheck source=lib/benchconfig.sh
 _FSS_BENCHCONFIG_LOADED='' . "$ROOT/lib/benchconfig.sh"
 
+t "bench config: catalog is well formed and covers the Frappe docs"
+for k in "${BC_KEYS[@]}"; do
+	IFS='|' read -r -a f <<<"${BC_INFO[$k]}"
+	[[ ${#f[@]} -eq 5 ]] || bad "$k: ${#f[@]} fields"
+	[[ "${f[0]}" =~ ^(flag|bool|int:[0-9]+:[0-9]+|port|redis|url|host|email|path|enum:[a-z/]+|list|json|secret|text)$ ]] || bad "$k: type ${f[0]}"
+	[[ "${f[1]}" =~ ^(none|cache|restart|procfile|reload)$ ]] || bad "$k: apply ${f[1]}"
+	[[ "${f[2]}" =~ ^(bench|site|any)$ ]] || bad "$k: scope ${f[2]}"
+done
+eq "${#BC_KEYS[@]}" "$(bc_keys | sort -u | grep -c .)" "no duplicate keys"
+# Keys documented on https://docs.frappe.io/framework/user/en/basics/site_config (except the
+# provider-specific integration keys, which can still be set as "another setting").
+for k in db_type db_name db_password admin_password allow_tests allow_cors allowed_referrers \
+	backup_encryption_key data_import_batch_size db_user deny_multiple_logins deny_multiple_sessions \
+	developer_mode disable_async disable_error_snapshot disable_global_search disable_scheduler \
+	disable_session_cache disable_website_cache encryption_key enable_frappe_logger error_report_email \
+	ignore_csrf install_apps host_name http_port keep_backups_for_hours local_infile logging \
+	maintenance_mode max_file_size max_reports_per_user monitor mute_emails pause_scheduler rate_limit \
+	robots_txt root_login root_password server_script_enabled skip_setup_wizard socketio_backend \
+	socketio_port webserver_port app_include_js app_include_css disable_transaction_log db_host db_port \
+	db_ssl_ca db_ssl_cert db_ssl_key rds_db read_from_replica different_credentials_for_replica \
+	replica_host replica_db_name replica_db_password auto_email_id mail_login \
+	always_use_account_email_id_as_sender always_use_account_name_as_sender_name email_sender_name \
+	mail_server mail_port mail_password pop_timeout use_ssl use_tls restart_supervisor_on_update \
+	restart_systemd_on_update release_bench background_workers dns_multitenant file_watcher_port \
+	frappe_user gunicorn_workers gunicorn_max_requests redis_cache redis_queue redis_socketio \
+	scheduler_tick_interval live_reload workers redis_cache_sentinel_enabled redis_cache_sentinels \
+	redis_cache_sentinel_password redis_cache_master_service redis_cache_master_password \
+	redis_queue_sentinel_enabled redis_queue_sentinels redis_queue_sentinel_password \
+	redis_queue_master_service redis_queue_master_password google_analytics_id extra_config \
+	db_socket serve_default_site; do
+	bc_known "$k" || bad "documented key missing from the catalog: $k"
+done
+
+t "bench config: lists, JSON, choices and scopes"
+eq '["https://a.com", "https://b.com"]' "$(bc_to_json allow_cors 'https://a.com, https://b.com')"
+eq '"*"' "$(bc_to_json allow_cors '*')" "allow_cors * stays a string"
+eq '["x"]' "$(bc_to_json install_apps '["x"]')" "JSON array accepted"
+eq '{"q": {"timeout": 30}}' "$(bc_to_json workers '{"q": {"timeout": 30}}')"
+bc_validate "$TMP" workers '[1' >/dev/null && bad "broken JSON accepted" || ok
+bc_validate "$TMP" workers '"text"' >/dev/null && bad "JSON string accepted for an object" || ok
+bc_validate "$TMP" install_apps ' , ' >/dev/null && bad "empty list accepted" || ok
+bc_validate "$TMP" socketio_backend python >/dev/null && ok || bad "enum value"
+bc_validate "$TMP" socketio_backend go >/dev/null && bad "bad enum value accepted" || ok
+bc_validate "$TMP" auto_email_id noreply@example.com >/dev/null && ok || bad "email"
+bc_validate "$TMP" auto_email_id nope >/dev/null && bad "bad email accepted" || ok
+bc_validate "$TMP" db_host 10.0.0.5 >/dev/null && ok || bad "IPv4 host"
+bc_validate "$TMP" db_host ::1 >/dev/null && ok || bad "IPv6 host"
+bc_validate "$TMP" db_host 'bad host' >/dev/null && bad "host with a space" || ok
+bc_validate "$TMP" db_ssl_ca relative.pem >/dev/null 2>&1 && bad "relative path accepted" || ok
+bc_validate "$TMP" logging 3 >/dev/null && bad "logging 3 accepted" || ok
+eq json "$(bc_type my_key '{"a": 1}')" "unknown key, JSON"
+eq '(hidden)' "$(bc_display mail_password x)" "secret type"
+eq '(hidden)' "$(bc_display dropbox_secret_key x)" "unknown secret-looking key"
+eq /etc/ssl/key.pem "$(bc_display db_ssl_key /etc/ssl/key.pem)" "a path to a key is shown"
+bc_in_scope db_name '' && bad "db_name is per site" || ok
+bc_in_scope db_name s1 && ok || bad "db_name in a site"
+bc_in_scope webserver_port s1 && bad "webserver_port is bench-wide" || ok
+bc_in_scope mute_emails '' && bc_in_scope mute_emails s1 && ok || bad "mute_emails anywhere"
+eq "Outgoing email" "$(bc_group mail_server)"
+[[ "$(bc_group_keys Redis | grep -c .)" -ge 10 ]] && ok || bad "Redis group"
+
 t "bench-config.sh argument handling"
 fails bash "$ROOT/bench-config.sh" set
 fails bash "$ROOT/bench-config.sh" set developer_mode
@@ -597,6 +658,8 @@ fails bash "$ROOT/bench-config.sh" show --bogus
 out=$(bash "$ROOT/bench-config.sh" set webserver_port=8001 --site x 2>&1) && bad "bench-wide key with --site" || ok
 [[ "$out" == *"bench-wide setting"* ]] && ok || bad "explains bench-wide keys: $out"
 out=$(bash "$ROOT/bench-config.sh" --help); [[ "$out" == *background_workers* && "$out" == *--no-restart* ]] && ok || bad "--help lists settings and options"
+out=$(bash "$ROOT/bench-config.sh" set db_name=x 2>&1) && bad "per-site key without --site" || ok
+[[ "$out" == *"add --site"* ]] && ok || bad "asks for --site: $out"
 
 # End-to-end against a fake bench (normal user only, like install-app above).
 t "bench-config.sh on a fake bench"
@@ -631,6 +694,10 @@ STUB
 	eq 18765 "$(bc_get "$CF" webserver_port)"
 	eq true "$(bc_get "$CF" my_flag)" "unknown key stored as a boolean"
 	eq hush "$(bc_get "$CF" db_password)" "other keys kept"
+	out=$(bc set 'allow_cors=https://a.example, https://b.example' mail_password=s3cr3t --bench "$FB2" --yes); rc=$?
+	eq 0 "$rc" "set list and secret ($out)"
+	eq '["https://a.example", "https://b.example"]' "$(bc_get "$CF" allow_cors)"
+	[[ "$out" == *s3cr3t* ]] && bad "printed a secret: $out" || ok
 	grep -qx 'bench --site all clear-cache' "$TMP/bench.log" && ok || bad "developer mode clears the cache: $(cat "$TMP/bench.log")"
 	grep -qx 'bench setup procfile' "$TMP/bench.log" && ok || bad "port change regenerates the Procfile"
 	grep -q 'restart' "$TMP/bench.log" && bad "restarted a development bench" || ok
@@ -654,9 +721,10 @@ STUB
 	bc_get "$CF" my_flag >/dev/null && bad "my_flag still set" || ok
 	bc_get "$CF" webserver_port >/dev/null && bad "webserver_port still set" || ok
 
-	# Menu (setsid: no terminal, prompts read stdin): background_workers (8), value 4, quit (25), apply (y).
+	# Menu (setsid: no terminal, prompts read stdin): group "Workers and performance" (5),
+	# background_workers (1), value 4, back (7), quit (17), apply (y).
 	: >"$TMP/bench.log"
-	out=$(printf '8\n4\n25\ny\n' | PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain \
+	out=$(printf '5\n1\n4\n7\n17\ny\n' | PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain \
 		setsid -w bash "$ROOT/bench-config.sh" "$FB2" 2>&1); rc=$?
 	eq 0 "$rc" "menu: exit status ($out)"
 	eq 4 "$(bc_get "$CF" background_workers)" "menu changed the value"
