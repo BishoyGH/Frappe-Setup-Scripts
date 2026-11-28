@@ -32,7 +32,6 @@ ui_parse_flags "$@"; set -- "${FSS_REST_ARGS[@]}"
 usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; echo; ui_flags_help; }
 
 CMD=build TARGET='' NEW_NAME='' NO_SWITCH=0
-case "${1:-}" in switch|back|status) CMD=$1; shift ;; esac
 _need_value() { [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "$1 needs a value (see --help)."; }
 while (($#)); do
 	case "$1" in
@@ -43,6 +42,8 @@ while (($#)); do
 		-y|--yes|--non-interactive) export ASSUME_DEFAULTS=1 ;;
 		-h|--help) usage; exit 0 ;;
 		-*) die "Unknown option: $1 (see --help)" ;;
+		# The command may come after options too (--yes back --bench ...).
+		switch|back|status) [[ "$CMD" == build ]] || die "Give one command only (see --help)."; CMD=$1 ;;
 		*) BENCH_PATH=$1 ;;
 	esac
 	shift
