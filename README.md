@@ -17,7 +17,7 @@ main menu. The questions appear as dialog boxes (arrow keys, Space to tick, Ente
 | `frappe-setup.sh` | Main menu: shows the benches already on the machine and launches the scripts below |
 | `install.sh` | Checks the machine, installs every prerequisite, creates a bench, fetches the apps you pick and (optionally) creates a site, for **development** or **production** |
 | `update-bench.sh` | Updates an existing bench and **all** of its sites, or upgrades it to a new Frappe major version |
-| `manage-sites.sh` | Create, migrate, back up, restore and remove sites; install or uninstall apps; get new apps; set the default site; HTTPS / developer mode |
+| `manage-sites.sh` | Create, migrate, back up, restore and remove sites; install or uninstall apps; get new apps; copy a site to staging; set the default site; HTTPS / developer mode; start a custom app |
 | `bench-config.sh` | View and change bench settings (workers, ports, developer mode, maintenance mode, Redis, nginx), bench-wide or per site, and restart when needed |
 | `ops.sh` | Production operations: scheduled backups with retention and encrypted offsite copies, restore (also from another server), rollback of a failed update, health checks with alerts, firewall/fail2ban/MariaDB tuning, custom domains and certificate renewal |
 | `get.sh` | The one-line installer above |
@@ -196,6 +196,7 @@ above the menu.
 
 - list sites with their installed apps
 - create a site (apps, admin password, default site, `/etc/hosts` entry in development)
+- copy a site to a staging site that cannot email customers or run scheduled jobs
 - install apps on a site / uninstall an app from a site
 - get a new official or custom app into the bench (branch matched to Frappe) and install it on a site
 - migrate one site or all sites
@@ -204,7 +205,8 @@ above the menu.
 - remove (drop) a site, with a final backup and a typed confirmation
 - change a site's Administrator password (typed or generated, optionally logging everyone out)
 - set the default site
-- production: set up HTTPS with Let's Encrypt; development: toggle developer mode
+- production: set up HTTPS with Let's Encrypt; development: toggle developer mode, and (once
+  developer mode is on) create a custom app
 
 In production, nginx and supervisor are reloaded automatically after a site is added or removed, and
 the bench is restarted after apps are installed.
@@ -225,6 +227,43 @@ when there are several.
 ```
 
 `./manage-sites.sh install-app --help` lists the options (`--no-migrate`, `--no-restart`, ...).
+
+### Copying a site to staging
+
+`clone-site` copies a site's database and uploaded files into a new site on the same bench, to try an
+upgrade, a new app or a risky change on real data. The copy is made safe before any data reaches it:
+
+- `mute_emails` is on, so it never sends email (including mail that was still queued on the live site)
+- `pause_scheduler` is on and the scheduler is turned off, so no scheduled jobs, syncs or reports run
+- `host_name` is the copy's own URL, so links in prints, emails and redirects never lead to the live site
+- it keeps the source's encryption key, so saved passwords (email accounts, integrations) still decrypt
+
+The source site is only read: a backup is taken from it, used for the copy, then removed. Users and
+passwords are the same as on the source. To refresh a staging copy later, run it again with `--replace`.
+
+```bash
+./manage-sites.sh clone-site                          # asks for the source, the new name and host_name
+DB_ROOT_PASSWORD=... ./manage-sites.sh clone-site --from erp.example.com --to staging.example.com --yes
+./manage-sites.sh clone-site --from erp.example.com --to staging.example.com --replace --no-files --yes
+```
+
+In production, point the copy's DNS at the server and use "Set up HTTPS" for it. `--help` lists the
+options (`--host-name`, `--no-files`, ...).
+
+### Starting a custom app (development)
+
+On a development bench with developer mode on, `new-app` runs `bench new-app` with your answers (title,
+publisher, email, license, branch), installs the app on a site, and can set its git remote and push
+the first commit. DocTypes you then create in Desk are saved as files in `apps/<app>`, ready to commit.
+It is not offered on production benches: build the app on a development bench, push it, then use
+`install-app --app-url` on the server.
+
+```bash
+./manage-sites.sh new-app                             # asks for everything
+./manage-sites.sh new-app --app my_app --site dev.localhost --remote git@github.com:me/my_app.git --push --yes
+```
+
+`./manage-sites.sh new-app --help` lists the options (`--license`, `--branch`, `--github-workflow`, ...).
 
 ## Bench settings (`bench-config.sh`)
 

@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Interactive site manager for a Frappe bench:
 # list, create, migrate, back up, restore and remove sites; change a site's Administrator password;
-# install/uninstall apps; fetch new apps into the bench; set the default site; HTTPS for production benches.
+# install/uninstall apps; fetch new apps into the bench; clone a site to a safe staging copy;
+# create a custom app on a development bench; set the default site; HTTPS for production benches.
 #
 # Usage: ./manage-sites.sh [--plain] [--quiet] [bench-path]       (menu)
 #        ./manage-sites.sh install-app [options]                   (add apps to an existing site)
-# Run ./manage-sites.sh install-app --help for its options.
+#        ./manage-sites.sh clone-site [options]                    (copy a site to a staging site)
+#        ./manage-sites.sh new-app [options]                       (new custom app, development only)
+# Run ./manage-sites.sh <command> --help for its options.
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/common.sh
@@ -14,6 +17,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$SCRIPT_DIR/lib/prereqs.sh"
 # shellcheck source=lib/apps.sh
 . "$SCRIPT_DIR/lib/apps.sh"
+# shellcheck source=lib/sites.sh
+. "$SCRIPT_DIR/lib/sites.sh"
 strict_mode
 FSS_ARGS="$*"
 ui_parse_flags "$@"; set -- "${FSS_REST_ARGS[@]}"
@@ -45,11 +50,73 @@ EOF
 	echo; ui_flags_help
 }
 
+clone_site_usage() {
+	cat <<'EOF'
+Usage: ./manage-sites.sh clone-site [options]
+
+Copy a site (database and, by default, uploaded files) into a staging site on the same bench, made
+safe to use: outgoing email is muted, the scheduler is paused and turned off, and host_name points at
+the copy, so it never emails real customers, runs scheduled jobs or links back to the live site.
+The source site is only read (a backup is taken from it). Anything not given is asked; with --yes
+nothing is asked. The MariaDB root password comes from DB_ROOT_PASSWORD when set.
+
+      --bench PATH         the bench (asked when there are several; required with --yes then)
+      --from SITE          the site to copy (asked when there are several; required with --yes then)
+      --to NAME            the new site's name (default: staging.<source>)
+      --host-name URL      host_name of the copy (default: https://<new> in production,
+                           http://<new>:<port> in development)
+      --no-files           copy the database only, not public and private files
+      --replace            the target site exists already: replace all its data (refresh a staging copy)
+  -y, --yes, --non-interactive   do not ask anything
+
+Examples:
+  ./manage-sites.sh clone-site                                     # asks for everything
+  DB_ROOT_PASSWORD=... ./manage-sites.sh clone-site --from erp.example.com --to staging.example.com --yes
+  ./manage-sites.sh clone-site --from erp.example.com --to staging.example.com --replace --yes
+EOF
+	echo; ui_flags_help
+}
+
+new_app_usage() {
+	cat <<'EOF'
+Usage: ./manage-sites.sh new-app [options]
+
+Start a custom app on a development bench: bench new-app, install it on a development site and,
+optionally, point it at your git repository and push the first commit. Only for development benches
+with developer mode on (that is what lets you create DocTypes inside the app). Anything not given is
+asked; with --yes nothing is asked (then --app is required).
+
+      --bench PATH         the bench (asked when there are several; required with --yes then)
+      --app NAME           app name: lowercase letters, digits and _ (e.g. my_app)
+      --title TEXT         app title (default: from the name, My App)
+      --description TEXT   one line about the app (default: the title)
+      --publisher TEXT     your name or company (default: git user.name)
+      --email EMAIL        contact email (default: git user.email)
+      --license ID         mit, agpl-3.0, gpl-3.0, ... or custom (default: mit)
+      --github-workflow    add a GitHub Actions workflow that runs the app's tests
+      --branch NAME        git branch of the app (default: the bench's Frappe branch)
+      --site NAME          install the app on this site (asked when there are several)
+      --no-install         only create the app; do not install it on a site
+      --remote URL         set this git URL as the app's origin remote
+      --push               push the first commit to --remote (asked when not given)
+  -y, --yes, --non-interactive   do not ask anything
+
+Examples:
+  ./manage-sites.sh new-app                                        # asks for everything
+  ./manage-sites.sh new-app --app my_app --site dev.localhost --remote git@github.com:me/my_app.git --push --yes
+EOF
+	echo; ui_flags_help
+}
+
 CMD='' SITE_ARG='' APPS_ARG='' URL_ARG='' BRANCH_ARG='' DO_MIGRATE=1 DO_RESTART=1
+FROM_ARG='' TO_ARG='' HOST_ARG='' CLONE_FILES=1 CLONE_REPLACE=0
+APP_ARG='' TITLE_ARG='' DESC_ARG='' PUBLISHER_ARG='' EMAIL_ARG='' LICENSE_ARG='' WORKFLOW_ARG=''
+REMOTE_ARG='' PUSH_ARG='' NO_INSTALL=0
 _need_value() { [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "$1 needs a value (see --help)."; }
+_several_benches() { [[ -z "${BENCH_PATH:-}" ]] && (( $(find_benches | grep -c . || true) > 1 )); }
 case "${1:-}" in
 	-h|--help)
-		sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
 		echo; ui_flags_help
 		exit 0 ;;
 	install-app|add-app)
@@ -75,9 +142,71 @@ case "${1:-}" in
 		fi
 		if [[ "${ASSUME_DEFAULTS:-0}" == 1 ]]; then
 			[[ -n "$APPS_ARG$URL_ARG" ]] || die "Say which app to install: --app NAME or --app-url URL."
-			if [[ -z "${BENCH_PATH:-}" ]] && (( $(find_benches | grep -c . || true) > 1 )); then
+			if _several_benches; then
 				die "There are several benches on this machine; pick one with --bench PATH."
 			fi
+		fi
+		;;
+	clone-site|clone)
+		CMD=clone-site; shift
+		while (($#)); do
+			case "$1" in
+				--bench) _need_value "$@"; BENCH_PATH=$2; shift ;;
+				--from|--site) _need_value "$@"; FROM_ARG=$2; shift ;;
+				--to) _need_value "$@"; TO_ARG=$2; shift ;;
+				--host-name|--host) _need_value "$@"; HOST_ARG=$2; shift ;;
+				--no-files) CLONE_FILES=0 ;;
+				--replace) CLONE_REPLACE=1 ;;
+				-y|--yes|--non-interactive) export ASSUME_DEFAULTS=1 ;;
+				-h|--help) clone_site_usage; exit 0 ;;
+				*) die "Unknown option for clone-site: $1 (see --help)" ;;
+			esac
+			shift
+		done
+		if [[ -n "$TO_ARG" ]] && ! _msg=$(valid_clone_target "$TO_ARG" "$FROM_ARG"); then die "--to: $_msg"; fi
+		if [[ -n "$HOST_ARG" ]] && ! _msg=$(valid_host_url "$HOST_ARG"); then die "--host-name: $_msg"; fi
+		if [[ "${ASSUME_DEFAULTS:-0}" == 1 ]] && _several_benches; then
+			die "There are several benches on this machine; pick one with --bench PATH."
+		fi
+		;;
+	new-app|create-app)
+		CMD=new-app; shift
+		while (($#)); do
+			case "$1" in
+				--bench) _need_value "$@"; BENCH_PATH=$2; shift ;;
+				--app|--name) _need_value "$@"; APP_ARG=$2; shift ;;
+				--title) _need_value "$@"; TITLE_ARG=$2; shift ;;
+				--description) _need_value "$@"; DESC_ARG=$2; shift ;;
+				--publisher) _need_value "$@"; PUBLISHER_ARG=$2; shift ;;
+				--email) _need_value "$@"; EMAIL_ARG=$2; shift ;;
+				--license) _need_value "$@"; LICENSE_ARG=$2; shift ;;
+				--github-workflow) WORKFLOW_ARG=y ;;
+				--branch) _need_value "$@"; BRANCH_ARG=$2; shift ;;
+				--site) _need_value "$@"; SITE_ARG=$2; shift ;;
+				--no-install) NO_INSTALL=1 ;;
+				--remote) _need_value "$@"; REMOTE_ARG=$2; shift ;;
+				--push) PUSH_ARG=y ;;
+				-y|--yes|--non-interactive) export ASSUME_DEFAULTS=1 ;;
+				-h|--help) new_app_usage; exit 0 ;;
+				*) die "Unknown option for new-app: $1 (see --help)" ;;
+			esac
+			shift
+		done
+		if [[ -n "$APP_ARG" ]] && ! _msg=$(valid_app_name "$APP_ARG"); then die "--app: $_msg"; fi
+		if [[ -n "$TITLE_ARG" ]] && ! _msg=$(valid_app_title "$TITLE_ARG"); then die "--title: $_msg"; fi
+		if [[ -n "$EMAIL_ARG" ]] && ! _msg=$(valid_email "$EMAIL_ARG"); then die "--email: $_msg"; fi
+		if [[ -n "$LICENSE_ARG" && ! "$LICENSE_ARG" =~ ^[a-z0-9][a-z0-9.+-]*$ ]]; then die "--license: use an id like mit, agpl-3.0 or custom."; fi
+		if [[ -n "$BRANCH_ARG" ]] && ! git check-ref-format --branch "$BRANCH_ARG" >/dev/null 2>&1; then
+			die "--branch: '$BRANCH_ARG' is not a valid branch name."
+		fi
+		if [[ -n "$REMOTE_ARG" && ! "$REMOTE_ARG" =~ ^(https?://|ssh://|git@[^:]+:|file://|/) ]]; then
+			die "--remote: use a git URL like git@github.com:me/my_app.git."
+		fi
+		[[ -n "$PUSH_ARG" && -z "$REMOTE_ARG" ]] && die "--push needs --remote URL."
+		[[ -n "$SITE_ARG" && "$NO_INSTALL" == 1 ]] && die "--site and --no-install contradict each other."
+		if [[ "${ASSUME_DEFAULTS:-0}" == 1 ]]; then
+			[[ -n "$APP_ARG" ]] || die "Name the app: --app NAME."
+			_several_benches && die "There are several benches on this machine; pick one with --bench PATH."
 		fi
 		;;
 	-*) die "Unknown option: $1 (see --help)" ;;
@@ -535,46 +664,244 @@ setup_https() {
 	success "HTTPS configured for $site."
 }
 
-if [[ "$CMD" == install-app ]]; then
-	cmd_install_app
-	exit 0
-fi
+# --------------------------------------------------------------------------
+# Staging copy of a site
+# --------------------------------------------------------------------------
+# clone_site: copy FROM_ARG into TO_ARG on the same bench (asked when empty) and make the copy safe:
+# outgoing email muted, scheduler paused and off, host_name pointing at the copy.
+clone_site() {
+	header "Copy a site to a staging site"
+	local src=$FROM_ARG dst=$TO_ARG host=$HOST_ARG exists=0 key='' _m
+	local -a sites=()
+	mapfile -t sites < <(bench_sites "$BENCH")
+	((${#sites[@]})) || die "$BENCH has no sites to copy."
+	if [[ -n "$src" ]]; then
+		[[ " ${sites[*]} " == *" $src "* ]] || die "No site named $src in $BENCH. Sites: ${sites[*]}"
+	elif [[ "${ASSUME_DEFAULTS:-0}" == 1 && ${#sites[@]} -gt 1 ]]; then
+		die "$BENCH has several sites (${sites[*]}); pick the one to copy with --from SITE."
+	else
+		pick_site src "Copy which site?" || return 0
+	fi
+	if [[ -z "$dst" ]]; then ask_valid dst "Name of the staging site" "staging.$src" valid_clone_target "$src"
+	elif ! _m=$(valid_clone_target "$dst" "$src"); then die "$_m"
+	fi
+	[[ -d "$BENCH/sites/$dst" ]] && exists=1
+	if ((exists && !CLONE_REPLACE)); then
+		[[ "${ASSUME_DEFAULTS:-0}" == 1 ]] && die "$dst already exists. Add --replace to overwrite its data with a fresh copy of $src."
+		warn "A site named $dst already exists."
+		ask_yes_no "Replace ALL data of $dst with a fresh copy of $src?" n || return 0
+	fi
+	[[ -n "$host" ]] || ask_valid host "host_name of the copy (used in links and emails)" \
+		"$(staging_host_url "$dst" "$PROD" "$BENCH")" valid_host_url
+	if ((CLONE_FILES)) && ! ask_yes_no "Copy uploaded files (public and private) too?" y; then CLONE_FILES=0; fi
+
+	ui_box "Staging copy" \
+		"$(kv From "$src (only read; a backup is taken)")" \
+		"$(kv To "$dst$( ((exists)) && echo ' (its current data is replaced)')")" \
+		"$(kv Copies "$( ((CLONE_FILES)) && echo 'database, public and private files' || echo 'database only')")" \
+		"$(kv Emails 'muted (mute_emails = 1)')" \
+		"$(kv Scheduler 'paused and turned off')" \
+		"$(kv host_name "$host")"
+	ask_yes_no "Make the copy now?" y || return 0
+	get_db_root_pw
+
+	# Back up the source into a folder of its own so the files of this copy are easy to find.
+	local tmp
+	tmp="$BENCH/sites/$src/private/backups/clone-to-$dst-$(date +%Y%m%d-%H%M%S)"
+	mkdir -p "$tmp"
+	local -a bflags=(--backup-path "$tmp")
+	((CLONE_FILES)) && bflags+=(--with-files)
+	b --site "$src" backup "${bflags[@]}" || { warn "The backup of $src failed; nothing was copied."; return 1; }
+	local db pub priv
+	db=$(find "$tmp" -maxdepth 1 -name '*-database.sql*' | head -1)
+	pub=$(find "$tmp" -maxdepth 1 -name '*-files.tar*' ! -name '*-private-files.tar*' | head -1)
+	priv=$(find "$tmp" -maxdepth 1 -name '*-private-files.tar*' | head -1)
+	[[ -n "$db" ]] || { warn "No database backup in $tmp."; return 1; }
+
+	if ((!exists)); then
+		local pw
+		pw=$(gen_password 24); mask_secret "$pw"   # replaced by the source's users on restore
+		b new-site "$dst" --admin-password "$pw" --db-root-password "$DB_ROOT_PW" || return 1
+	fi
+	# Safety first: these live in the copy's site_config.json, so they hold before any data arrives.
+	b --site "$dst" set-config mute_emails 1 || return 1
+	b --site "$dst" set-config pause_scheduler 1 || return 1
+	# The same encryption key, or saved passwords (email accounts, integrations) cannot be read.
+	if key=$(json_value "$BENCH/sites/$src/site_config.json" encryption_key); then
+		mask_secret "$key"
+		b --site "$dst" set-config encryption_key "$key" || return 1
+	fi
+	local -a rargs=(--site "$dst" restore "$db" --db-root-password "$DB_ROOT_PW" --force)
+	[[ -n "$pub" ]] && rargs+=(--with-public-files "$pub")
+	[[ -n "$priv" ]] && rargs+=(--with-private-files "$priv")
+	b "${rargs[@]}" || { warn "Restoring into $dst failed. The backup is kept in $tmp."; return 1; }
+	# The restored database still says "scheduler enabled"; turn it off there too.
+	b --site "$dst" disable-scheduler || return 1
+	b --site "$dst" set-config host_name "$host" || return 1
+	b --site "$dst" clear-cache || true
+	rm -rf "$tmp"
+
+	if ((!PROD)); then
+		if site_dev_mode "$BENCH" "$src"; then b --site "$dst" set-config developer_mode 1 || true; fi
+		[[ "$dst" == *.localhost ]] || { ask_yes_no "Add $dst to /etc/hosts?" y && b --site "$dst" add-to-hosts; } || true
+	fi
+	after_site_change
+	success "$dst is a copy of $src. Log in with the same users and passwords as on $src."
+	info "Emails stay muted and the scheduler stays off on $dst until you change mute_emails / pause_scheduler (./bench-config.sh)."
+	if ((PROD)); then info "Point $dst's DNS at this server, then use 'Set up HTTPS' for it."; fi
+	return 0
+}
+
+# --------------------------------------------------------------------------
+# Custom app scaffolding (development benches)
+# --------------------------------------------------------------------------
+# bench_with_answers <answers-file> <bench-args...>: bench reading its prompts from a file.
+bench_with_answers() { local f=$1; shift; bench "$@" <"$f"; }
+
+# create_new_app: bench new-app, install on a development site, set up the git remote.
+create_new_app() {
+	header "Create a custom app"
+	((PROD)) && die "new-app is for development benches; this is a production bench. Create apps on a development bench, push them to git, then install them here with install-app."
+	if ! bench_dev_mode "$BENCH"; then
+		warn "Developer mode is off on this bench. It is what lets you create DocTypes inside your app."
+		[[ "${ASSUME_DEFAULTS:-0}" == 1 ]] && die "Turn developer mode on first (./bench-config.sh, General > developer_mode), or run without --yes."
+		ask_yes_no "Turn developer mode on for the whole bench?" y || return 0
+		b set-config -g developer_mode 1
+	fi
+	local name=$APP_ARG title=$TITLE_ARG desc=$DESC_ARG publisher=$PUBLISHER_ARG email=$EMAIL_ARG
+	local license=$LICENSE_ARG workflow=$WORKFLOW_ARG branch=$BRANCH_ARG remote=$REMOTE_ARG push=$PUSH_ARG
+	local site=$SITE_ARG _m
+	if [[ -z "$name" ]]; then ask_valid name "App name (lowercase letters, digits and _, like my_app)" "" valid_app_name "$BENCH"
+	elif ! _m=$(valid_app_name "$name" "$BENCH"); then die "$_m"
+	fi
+
+	# The site comes first, so an unattended run stops before it creates anything.
+	local -a sites=()
+	mapfile -t sites < <(bench_sites "$BENCH")
+	if ((NO_INSTALL)); then site=''
+	elif [[ -n "$site" ]]; then
+		[[ " ${sites[*]} " == *" $site "* ]] || die "No site named $site in $BENCH. Sites: ${sites[*]}"
+	elif ((${#sites[@]} == 0)); then
+		warn "This bench has no sites yet; the app is only created. Install it later with: ./manage-sites.sh install-app --app $name"
+	elif ((${#sites[@]} == 1)); then site=${sites[0]}
+	elif [[ "${ASSUME_DEFAULTS:-0}" == 1 ]]; then
+		die "$BENCH has several sites (${sites[*]}); pick one with --site NAME, or --no-install."
+	else
+		choose site "Install $name on which site?" 1 "${sites[@]}" "none|do not install it yet"
+		[[ "$site" == none ]] && site=''
+	fi
+
+	local def_pub def_mail
+	def_pub=$(git config --get user.name 2>/dev/null || id -un)
+	def_mail=$(git config --get user.email 2>/dev/null || echo "$(id -un)@example.com")
+	[[ -n "$title" ]] || ask_valid title "App title" "$(app_title_from_name "$name")" valid_app_title
+	[[ -n "$desc" ]] || ask desc "One line about the app" "$title"
+	[[ -n "$publisher" ]] || ask publisher "Publisher (you or your company)" "$def_pub"
+	[[ -n "$email" ]] || ask_valid email "Publisher email" "$def_mail" valid_email
+	[[ -n "$license" ]] || choose license "License" 1 "mit|MIT, permissive" "agpl-3.0|GNU AGPL v3, like Frappe and ERPNext" "gpl-3.0|GNU GPL v3"
+	if [[ -z "$workflow" ]]; then
+		if ask_yes_no "Add a GitHub Actions workflow that runs the app's tests?" n; then workflow=y; else workflow=n; fi
+	fi
+	local def_branch
+	def_branch=$(git -C "$BENCH/apps/frappe" symbolic-ref --short HEAD 2>/dev/null || echo develop)
+	[[ -n "$branch" ]] || ask branch "Git branch of the app" "$def_branch"
+	git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "'$branch' is not a valid branch name."
+
+	local answers
+	answers=$(mktemp)
+	new_app_answers "$title" "$desc" "$publisher" "$email" "$license" "$workflow" "$branch" >"$answers"
+	info "Creating $name: '$title' by $publisher <$email>, $license license, branch $branch."
+	local rc=0
+	( cd "$BENCH" && run bench_with_answers "$answers" new-app "$name" ) || rc=$?
+	rm -f "$answers"
+	((rc == 0)) || { warn "bench new-app failed (exit $rc)."; return 1; }
+	local dir="$BENCH/apps/$name"
+	[[ -d "$dir" ]] || { warn "bench new-app did not create $dir."; return 1; }
+	# Frappe 15 does not ask for a branch; rename git's default branch to the one chosen.
+	if git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+		local cur
+		cur=$(git -C "$dir" symbolic-ref --short HEAD 2>/dev/null || true)
+		[[ -n "$cur" && "$cur" != "$branch" ]] && run git -C "$dir" branch -m "$cur" "$branch"
+	fi
+
+	if [[ -z "$remote" && "${ASSUME_DEFAULTS:-0}" != 1 ]]; then
+		ask_optional remote "Git URL of the app's repository (empty: set it up later)" ""
+		if [[ -n "$remote" && ! "$remote" =~ ^(https?://|ssh://|git@[^:]+:|file://|/) ]]; then
+			warn "$remote does not look like a git URL; skipping the remote."; remote=''
+		fi
+	fi
+	if [[ -n "$remote" ]]; then
+		if git -C "$dir" remote get-url origin >/dev/null 2>&1; then run git -C "$dir" remote set-url origin "$remote"
+		else run git -C "$dir" remote add origin "$remote"
+		fi
+		if [[ -z "$push" && "${ASSUME_DEFAULTS:-0}" != 1 ]] && ask_yes_no "Push the first commit to $remote now? (the repository should be empty)" y; then push=y; fi
+		if [[ "$push" == y ]]; then
+			run git -C "$dir" push -u origin "$branch" \
+				|| warn "The push failed. Check the repository and your git credentials, then run: cd $dir && git push -u origin $branch"
+		fi
+	fi
+
+	if [[ -n "$site" ]]; then
+		if ! site_dev_mode "$BENCH" "$site"; then
+			info "Turning developer mode on for $site, so you can create DocTypes in $name there."
+			b --site "$site" set-config developer_mode 1
+		fi
+		install_on_site "$site" "$name" || return 1
+	fi
+	success "$name is ready in $dir."
+	info "Next: start the bench (bench start), open ${site:-your site} and create DocTypes in the module '$title'. They are saved as files in $dir, so commit them with git."
+	return 0
+}
+
+case "$CMD" in
+	install-app) cmd_install_app; exit 0 ;;
+	clone-site) clone_site; exit 0 ;;
+	new-app) create_new_app; exit 0 ;;
+esac
 
 # --------------------------------------------------------------------------
 # Menu
 # --------------------------------------------------------------------------
-menu_opts=(
-	"list|List sites and their apps"
-	"create|Create a new site"
-	"install-app|Install apps on a site"
-	"uninstall-app|Uninstall an app from a site"
-	"get-app|Get a new app and install it on a site"
-	"migrate|Migrate (update) a site or all sites"
-	"backup|Back up a site or all sites"
-	"restore|Restore a site from a backup"
-	"remove|Remove (drop) a site"
-	"admin-password|Change a site's Administrator password"
-	"default|Set the default site"
-	"config|Bench settings (workers, ports, developer mode, ...)"
-)
-if ((PROD)); then
-	menu_opts+=("https|Set up HTTPS (Let's Encrypt) for a site")
-else
-	menu_opts+=("devmode|Toggle developer mode for a site")
-fi
-menu_opts+=("quit|Exit")
+# The menu is built before each choice: "new-app" appears once developer mode is on.
+build_menu() {
+	menu_opts=(
+		"list|List sites and their apps"
+		"create|Create a new site"
+		"clone|Copy a site to a staging site (emails muted, scheduler off)"
+		"install-app|Install apps on a site"
+		"uninstall-app|Uninstall an app from a site"
+		"get-app|Get a new app and install it on a site"
+		"migrate|Migrate (update) a site or all sites"
+		"backup|Back up a site or all sites"
+		"restore|Restore a site from a backup"
+		"remove|Remove (drop) a site"
+		"admin-password|Change a site's Administrator password"
+		"default|Set the default site"
+		"config|Bench settings (workers, ports, developer mode, ...)"
+	)
+	if ((PROD)); then
+		menu_opts+=("https|Set up HTTPS (Let's Encrypt) for a site")
+	else
+		bench_dev_mode "$BENCH" && menu_opts+=("new-app|Create a custom app (bench new-app) and install it")
+		menu_opts+=("devmode|Toggle developer mode for a site")
+	fi
+	menu_opts+=("quit|Exit")
+}
 
 list_sites
 while true; do
 	echo >&2
+	build_menu
 	choose ACTION "What do you want to do? (bench: $BENCH)" 1 "${menu_opts[@]}"
 	# Ask for the MariaDB password here (not in the subshell) so it is remembered between actions.
-	case "$ACTION" in create|restore|remove) get_db_root_pw ;; esac
+	case "$ACTION" in create|clone|restore|remove) get_db_root_pw ;; esac
 	# Each action runs in a subshell so a failed bench command returns to the menu.
 	case "$ACTION" in
 		quit) break ;;
 		list) list_sites ;;
 		create) ( create_site ) || warn "Site creation did not finish." ;;
+		clone) ( clone_site ) || warn "The staging copy did not finish." ;;
+		new-app) ( create_new_app ) || warn "Creating the app did not finish." ;;
 		install-app) ( install_app_on_site ) || warn "App install did not finish." ;;
 		uninstall-app) ( uninstall_app_from_site ) || warn "Uninstall did not finish." ;;
 		get-app) ( get_new_app ) || warn "Getting the app did not finish." ;;
