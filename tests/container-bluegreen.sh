@@ -66,6 +66,14 @@ step "Before: a marker record on $SITE"
 as_frappe "cd $BLUE && bench --site $SITE execute frappe.client.insert --kwargs '{\"doc\": {\"doctype\": \"ToDo\", \"description\": \"ci-bluegreen-marker\"}}'"
 [[ "$(marker_count "$BLUE")" == 1 ]] || fail "marker not written"
 
+# Give the old site an encryption key, as any site that has stored a password has, so the copy must carry it.
+python3 - "$BLUE/sites/$SITE/site_config.json" <<'PY'
+import json, secrets, sys, base64
+p = sys.argv[1]; c = json.load(open(p))
+c.setdefault("encryption_key", base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())
+json.dump(c, open(p, "w"), indent=1)
+PY
+
 step "Blue/green upgrade to $TO"
 bg "--to $TO $BLUE" 2>&1 | tee /tmp/bg1.log
 is_bench_dir() { [[ -d "$1/apps/frappe" && -d "$1/sites" ]]; }
@@ -77,7 +85,9 @@ is_bench_dir "$GREEN" || fail "the new bench $GREEN was not built"
 python3 - "$BLUE/sites/$SITE/site_config.json" "$GREEN/sites/$SITE/site_config.json" <<'PY' || fail "the encryption key was not copied"
 import json, sys
 a, b = (json.load(open(p)) for p in sys.argv[1:])
-sys.exit(0 if a.get("encryption_key") and a.get("encryption_key") == b.get("encryption_key") else 1)
+# Frappe writes the key only when something is first encrypted; a site without one has nothing to decrypt.
+print("encryption_key:", "copied" if a.get("encryption_key") else "none on the old site yet")
+sys.exit(0 if a.get("encryption_key") == b.get("encryption_key") else 1)
 PY
 
 if [[ "$MODE" != production ]]; then
