@@ -20,6 +20,8 @@ mkdir -p "$HOME"
 . "$ROOT/lib/ops.sh"
 # shellcheck source=lib/benchconfig.sh
 . "$ROOT/lib/benchconfig.sh"
+# shellcheck source=lib/sites.sh
+. "$ROOT/lib/sites.sh"
 # shellcheck source=lib/multibench.sh
 . "$ROOT/lib/multibench.sh"
 
@@ -606,6 +608,25 @@ case "$1" in
 		echo "$name" >>sites/apps.txt ;;
 	list-apps) echo "frappe 16.0.0 version-16"; cat "sites/$site/installed" 2>/dev/null | sed 's/$/ 1.0.0 main/' ;;
 	install-app) shift; [[ -n "${STUB_FAIL_INSTALL:-}" ]] && exit 1; printf '%s\n' "$@" >>"sites/$site/installed" ;;
+	new-site) mkdir -p "sites/$2" && echo '{"encryption_key": "fresh"}' >"sites/$2/site_config.json" ;;
+	backup)
+		shift; dir="sites/$site/private/backups" files=0
+		while (($#)); do case "$1" in --backup-path) dir=$2; shift ;; --with-files) files=1 ;; esac; shift; done
+		mkdir -p "$dir"; stem="$dir/20261128_000000-${site//./_}"
+		: >"$stem-database.sql.gz"
+		((files)) && : >"$stem-files.tar" && : >"$stem-private-files.tar" ;;
+	set-config)
+		shift; file="sites/$site/site_config.json"
+		[[ "$1" == -g ]] && { file=sites/common_site_config.json; shift; }
+		python3 -c 'import json,sys; f=sys.argv[1]
+try: d=json.load(open(f))
+except Exception: d={}
+d[sys.argv[2]]=sys.argv[3]; json.dump(d,open(f,"w"))' "$file" "$1" "$2" ;;
+	new-app)
+		[[ -n "${STUB_FAIL_NEWAPP:-}" ]] && exit 1
+		cat >"$STUB_LOG.answers"
+		git init -q -b master "apps/$2" && git -C "apps/$2" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "feat: Initialize App"
+		echo "$2" >>sites/apps.txt ;;
 esac
 exit 0
 STUB
@@ -666,6 +687,160 @@ STUB
 		setsid -w bash "$ROOT/manage-sites.sh" install-app --bench "$FBENCH" 2>&1); rc=$?
 	eq 0 "$rc" "interactive: exit status ($out)"
 	grep -qx 'bench --site only.localhost install-app erpnext' "$TMP/bench.log" && ok || bad "interactive install: $(cat "$TMP/bench.log")"
+	rm -rf "$FBENCH"
+fi
+
+t "manage-sites.sh clone-site and new-app argument handling"
+fails bash "$ROOT/manage-sites.sh" clone-site --bogus
+fails bash "$ROOT/manage-sites.sh" clone-site --to
+fails bash "$ROOT/manage-sites.sh" clone-site --from a.localhost --to a.localhost
+fails bash "$ROOT/manage-sites.sh" clone-site --host-name ftp://x
+fails bash "$ROOT/manage-sites.sh" new-app --app Bad-Name
+fails bash "$ROOT/manage-sites.sh" new-app --app json
+fails bash "$ROOT/manage-sites.sh" new-app --push
+fails bash "$ROOT/manage-sites.sh" new-app --app my_app --site a.localhost --no-install
+out=$(ASSUME_DEFAULTS=1 bash "$ROOT/manage-sites.sh" new-app --yes 2>&1) && bad "new-app --yes without --app" || ok
+[[ "$out" == *"--app NAME"* ]] && ok || bad "new-app asks for --app: $out"
+out=$(bash "$ROOT/manage-sites.sh" clone-site --help); [[ "$out" == *--replace* && "$out" == *mute* ]] && ok || bad "clone-site --help"
+out=$(bash "$ROOT/manage-sites.sh" new-app --help); [[ "$out" == *--remote* ]] && ok || bad "new-app --help"
+out=$(bash "$ROOT/manage-sites.sh" --help); [[ "$out" == *clone-site* && "$out" == *new-app* ]] && ok || bad "--help lists the commands"
+
+t "staging and new-app helpers"
+SB="$TMP/sitesbench"; mkdir -p "$SB/sites/a.localhost" "$SB/sites/b.localhost" "$SB/apps/frappe"
+echo '{"webserver_port": 8001}' >"$SB/sites/common_site_config.json"
+echo '{"encryption_key": "abc=", "mute_emails": true}' >"$SB/sites/a.localhost/site_config.json"
+echo '{}' >"$SB/sites/b.localhost/site_config.json"
+eq "abc=" "$(json_value "$SB/sites/a.localhost/site_config.json" encryption_key)" "json string"
+eq 1 "$(json_value "$SB/sites/a.localhost/site_config.json" mute_emails)" "json true"
+json_value "$SB/sites/b.localhost/site_config.json" encryption_key >/dev/null && bad "missing key found" || ok
+eq http://s.localhost:8001 "$(staging_host_url s.localhost 0 "$SB")" "dev host uses the bench port"
+eq https://staging.example.com "$(staging_host_url staging.example.com 1 "$SB")" "production host"
+bench_dev_mode "$SB" && bad "dev mode off" || ok
+echo '{"encryption_key": "abc=", "developer_mode": 1}' >"$SB/sites/a.localhost/site_config.json"
+bench_dev_mode "$SB" && ok || bad "a site's developer mode counts"
+site_dev_mode "$SB" b.localhost && bad "b has no developer mode" || ok
+echo '{"developer_mode": 1}' >"$SB/sites/common_site_config.json"
+site_dev_mode "$SB" b.localhost && ok || bad "b inherits the bench's developer mode"
+echo '{"developer_mode": 0}' >"$SB/sites/b.localhost/site_config.json"
+site_dev_mode "$SB" b.localhost && bad "a site can turn it off" || ok
+valid_host_url https://staging.example.com >/dev/null && ok || bad "https URL"
+valid_host_url http://s.localhost:8000 >/dev/null && ok || bad "URL with port"
+valid_host_url staging.example.com >/dev/null && bad "URL without scheme" || ok
+valid_clone_target b.localhost a.localhost >/dev/null && ok || bad "clone target"
+valid_clone_target a.localhost a.localhost >/dev/null && bad "clone onto itself" || ok
+valid_app_name my_app "$SB" >/dev/null && ok || bad "my_app"
+valid_app_name frappe "$SB" >/dev/null && bad "frappe" || ok
+valid_app_name 1app >/dev/null && bad "starts with a digit" || ok
+valid_app_name my-app >/dev/null && bad "dash" || ok
+valid_app_name json >/dev/null && bad "python module" || ok
+valid_app_name class >/dev/null && bad "keyword" || ok
+eq "My Cool App" "$(app_title_from_name my_cool_app)" "title from name"
+valid_app_title "My App 2" >/dev/null && ok || bad "title"
+valid_app_title "2 App" >/dev/null && bad "title starts with a digit" || ok
+eq "T|D|P|e@x.io|mit|n|develop" "$(new_app_answers T D P e@x.io mit n develop | paste -sd'|')" "answers order"
+
+# End-to-end on a fake bench, with the same stub bench as install-app (normal user only).
+t "manage-sites.sh clone-site on a fake bench"
+if [[ "$(id -u)" -eq 0 ]]; then
+	echo "SKIP [$CURRENT] run as a normal user to test this (the scripts refuse root)" >&2
+else
+	printf '#!/bin/sh\nexit 0\n' >"$TMP/bin/mariadb"; chmod +x "$TMP/bin/mariadb"
+	cs() { PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain DB_ROOT_PASSWORD=rootpw \
+		bash "$ROOT/manage-sites.sh" clone-site "$@" </dev/null 2>&1; }
+	FBENCH="$TMP/fss-test-bench-$$"
+	mkbench "$FBENCH" one.localhost two.localhost
+	echo '{"db_name": "_one", "encryption_key": "SECRETKEY"}' >"$FBENCH/sites/one.localhost/site_config.json"
+
+	: >"$TMP/bench.log"
+	out=$(cs --bench "$FBENCH" --from one.localhost --yes); rc=$?
+	eq 0 "$rc" "clone: exit status ($out)"
+	grep -qE '^bench --site one.localhost backup --backup-path .*/clone-to-staging.one.localhost-[0-9-]+ --with-files$' "$TMP/bench.log" && ok || bad "backs up the source with files: $(cat "$TMP/bench.log")"
+	[[ $(grep -c '^bench --site one.localhost ' "$TMP/bench.log") == 1 ]] && ok || bad "only a backup touches the source"
+	grep -qx 'bench new-site staging.one.localhost --admin-password .* --db-root-password rootpw' "$TMP/bench.log" && ok || bad "creates the copy"
+	grep -qE '^bench --site staging.one.localhost restore .*-database.sql.gz --db-root-password rootpw --force --with-public-files .*-files.tar --with-private-files .*-private-files.tar$' "$TMP/bench.log" && ok || bad "restores data and files"
+	l_mute=$(grep -n 'staging.one.localhost set-config mute_emails 1' "$TMP/bench.log" | cut -d: -f1)
+	l_pause=$(grep -n 'staging.one.localhost set-config pause_scheduler 1' "$TMP/bench.log" | cut -d: -f1)
+	l_rest=$(grep -n 'staging.one.localhost restore' "$TMP/bench.log" | cut -d: -f1)
+	[[ -n "$l_mute" && -n "$l_pause" && $l_mute -lt $l_rest && $l_pause -lt $l_rest ]] && ok || bad "emails muted and scheduler paused before the data arrives"
+	grep -qx 'bench --site staging.one.localhost disable-scheduler' "$TMP/bench.log" && ok || bad "scheduler turned off in the restored database"
+	grep -qx 'bench --site staging.one.localhost set-config host_name http://staging.one.localhost:8000' "$TMP/bench.log" && ok || bad "host_name set"
+	eq SECRETKEY "$(json_value "$FBENCH/sites/staging.one.localhost/site_config.json" encryption_key)" "copy keeps the source's encryption key"
+	eq 1 "$(json_value "$FBENCH/sites/staging.one.localhost/site_config.json" mute_emails)" "mute_emails in the copy's config"
+	[[ "$out" != *SECRETKEY* ]] && ok || bad "encryption key printed"
+	ls -d "$FBENCH"/sites/one.localhost/private/backups/clone-to-* >/dev/null 2>&1 && bad "clone backup left behind" || ok
+
+	: >"$TMP/bench.log"
+	out=$(cs --bench "$FBENCH" --from one.localhost --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *--replace* ]] && ok || bad "existing target needs --replace: $out"
+	grep -q 'backup\|restore' "$TMP/bench.log" && bad "did work before refusing" || ok
+	out=$(cs --bench "$FBENCH" --from one.localhost --replace --no-files --host-name https://stg.example.com --yes); rc=$?
+	eq 0 "$rc" "refresh: exit status ($out)"
+	grep -q 'new-site' "$TMP/bench.log" && bad "refresh created the site again" || ok
+	grep -qE 'one.localhost backup --backup-path [^ ]+$' "$TMP/bench.log" && ok || bad "--no-files backs up the database only"
+	grep -qE 'staging.one.localhost restore .* --force$' "$TMP/bench.log" && ok || bad "--no-files restores the database only"
+	grep -qx 'bench --site staging.one.localhost set-config host_name https://stg.example.com' "$TMP/bench.log" && ok || bad "--host-name"
+
+	out=$(cs --bench "$FBENCH" --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"--from SITE"* ]] && ok || bad "several sites need --from with --yes: $out"
+	out=$(cs --bench "$FBENCH" --from nope.localhost --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"No site named"* ]] && ok || bad "unknown source: $out"
+
+	# Interactive, one site: name, host_name and files take their defaults, then confirm.
+	mkbench "$FBENCH" only.localhost
+	: >"$TMP/bench.log"
+	out=$(printf '\n\n\n\n' | PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain DB_ROOT_PASSWORD=rootpw \
+		setsid -w bash "$ROOT/manage-sites.sh" clone-site --bench "$FBENCH" 2>&1); rc=$?
+	eq 0 "$rc" "interactive clone: exit status ($out)"
+	grep -qx 'bench --site staging.only.localhost disable-scheduler' "$TMP/bench.log" && ok || bad "interactive clone: $(cat "$TMP/bench.log")"
+	rm -rf "$FBENCH"
+fi
+
+t "manage-sites.sh new-app on a fake bench"
+if [[ "$(id -u)" -eq 0 ]]; then
+	echo "SKIP [$CURRENT] run as a normal user to test this (the scripts refuse root)" >&2
+else
+	na() { PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain \
+		bash "$ROOT/manage-sites.sh" new-app "$@" </dev/null 2>&1; }
+	FBENCH="$TMP/fss-test-bench-$$"
+	mkbench "$FBENCH" one.localhost two.localhost
+	: >"$TMP/bench.log"
+	out=$(na --bench "$FBENCH" --app my_tool --site one.localhost --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"eveloper mode"* ]] && ok || bad "refuses without developer mode: $out"
+	grep -q new-app "$TMP/bench.log" && bad "created an app without developer mode" || ok
+	out=$(printf '' | PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain setsid -w bash "$ROOT/manage-sites.sh" "$FBENCH" 2>&1)
+	[[ "$out" == *devmode* && "$out" != *new-app* ]] && ok || bad "menu hides new-app without developer mode"
+
+	echo '{"developer_mode": 1}' >"$FBENCH/sites/common_site_config.json"
+	out=$(printf '' | PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/bench.log" FSS_GUARD=0 FSS_UI=plain setsid -w bash "$ROOT/manage-sites.sh" "$FBENCH" 2>&1)
+	[[ "$out" == *new-app* ]] && ok || bad "menu offers new-app in developer mode"
+	out=$(na --bench "$FBENCH" --app my_tool --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"--site NAME"* ]] && ok || bad "several sites need --site: $out"
+	out=$(na --bench "$FBENCH" --app erpnext --yes); rc=$?
+	[[ $rc -ne 0 && "$out" == *"already has an app"* ]] && ok || bad "existing app name: $out"
+	grep -q new-app "$TMP/bench.log" && bad "created an app before refusing" || ok
+
+	REMOTE="$TMP/remote/my_tool.git"; git init -q --bare "$REMOTE"
+	: >"$TMP/bench.log"
+	out=$(na --bench "$FBENCH" --app my_tool --site one.localhost --publisher "Acme Ltd" --email dev@acme.io \
+		--remote "$REMOTE" --push --yes); rc=$?
+	eq 0 "$rc" "new-app: exit status ($out)"
+	grep -qx 'bench new-app my_tool' "$TMP/bench.log" && ok || bad "runs bench new-app: $(cat "$TMP/bench.log")"
+	eq "My Tool|My Tool|Acme Ltd|dev@acme.io|mit|n|version-16" "$(paste -sd'|' "$TMP/bench.log.answers")" "answers given to bench new-app"
+	eq version-16 "$(git -C "$FBENCH/apps/my_tool" symbolic-ref --short HEAD)" "app branch follows Frappe's"
+	eq "$REMOTE" "$(git -C "$FBENCH/apps/my_tool" remote get-url origin)" "origin remote"
+	git -C "$REMOTE" rev-parse -q --verify refs/heads/version-16 >/dev/null && ok || bad "first commit pushed"
+	grep -qx 'bench --site one.localhost install-app my_tool' "$TMP/bench.log" && ok || bad "installs on the chosen site"
+	grep -qx 'bench --site one.localhost migrate' "$TMP/bench.log" && ok || bad "migrates the site"
+	grep -q 'two.localhost' "$TMP/bench.log" && bad "touched the other site" || ok
+
+	: >"$TMP/bench.log"
+	out=$(na --bench "$FBENCH" --app other_tool --no-install --branch main --license agpl-3.0 --github-workflow --yes); rc=$?
+	eq 0 "$rc" "new-app --no-install: exit status ($out)"
+	grep -q 'install-app' "$TMP/bench.log" && bad "--no-install installed the app" || ok
+	eq main "$(git -C "$FBENCH/apps/other_tool" symbolic-ref --short HEAD)" "--branch"
+	eq "agpl-3.0|y|main" "$(tail -3 "$TMP/bench.log.answers" | paste -sd'|')" "--license, --github-workflow, --branch"
+	out=$(STUB_FAIL_NEWAPP=1 na --bench "$FBENCH" --app third_tool --no-install --yes); rc=$?
+	[[ $rc -ne 0 ]] && ok || bad "a failed bench new-app fails the run: $out"
 	rm -rf "$FBENCH"
 fi
 
