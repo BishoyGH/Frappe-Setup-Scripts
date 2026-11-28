@@ -96,7 +96,8 @@ check_bench "${FROM#version-}" 3.11
 [[ "$(tr -d '[:space:]' <"$BENCH/.nvmrc")" == 18 ]] || fail ".nvmrc is $(cat "$BENCH/.nvmrc"), expected 18 after the rollback"
 
 step "Upgrade to $TO again, without the failure"
-upgrade 2>&1 | tee /tmp/upgrade2.log
+rc=0; upgrade 2>&1 | tee /tmp/upgrade2.log || rc=$?
+((rc == 0)) || fail "the upgrade failed (exit $rc): $(grep -E 'did not finish|Not answering' /tmp/upgrade2.log | head -3)"
 check_bench "${TO#version-}" 3.14
 [[ "$(tr -d '[:space:]' <"$BENCH/.nvmrc")" == 24 ]] || fail ".nvmrc is $(cat "$BENCH/.nvmrc"), expected 24"
 grep -q "FRAPPE_BRANCH=$TO" "$BENCH/.frappe-setup.env" || fail ".frappe-setup.env still names the old branch"

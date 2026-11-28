@@ -276,7 +276,11 @@ do_upgrade() {
 	fi
 
 	header "Installing requirements, migrating sites and building assets"
-	run_bench_update --no-backup --force "${RESET_FLAG[@]}"
+	# After a major version change, bench update rewrites the production config and first asks
+	# "supervisor.conf already exists ... continue? [y/N]". Nobody can answer that in the middle of
+	# this run (with --yes or from cron it aborted the whole upgrade), and reload_production below
+	# writes the config again anyway, so answer yes.
+	{ yes y 2>/dev/null || true; } | with_bench "$BENCH" update --no-backup --force "${RESET_FLAG[@]}" || update_failed "bench update"
 	if [[ -f "$BENCH/.frappe-setup.env" ]]; then
 		sed -i -e "s/^FRAPPE_BRANCH=.*/FRAPPE_BRANCH=$target/" -e "s/^PYTHON_VERSION=.*/PYTHON_VERSION=$py/" \
 			-e "s/^NODE_VERSION=.*/NODE_VERSION=$node/" "$BENCH/.frappe-setup.env"
