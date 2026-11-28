@@ -24,6 +24,8 @@ mkdir -p "$HOME"
 . "$ROOT/lib/sites.sh"
 # shellcheck source=lib/multibench.sh
 . "$ROOT/lib/multibench.sh"
+# shellcheck source=lib/bluegreen.sh
+. "$ROOT/lib/bluegreen.sh"
 
 PASS=0 FAIL=0 CURRENT=''
 t() { CURRENT=$1; }
@@ -845,6 +847,47 @@ else
 fi
 
 # --------------------------------------------------------------------------
+t "bluegreen: pair file, config copy, cron move"
+BG=$TMP/bg; mkdir -p "$BG/blue/sites/s1" "$BG/green/sites"
+bg_save "$BG/green" BLUE=/x/blue STATE=building
+bg_save "$BG/green" STATE=copied
+eq /x/blue "$(bg_get "$BG/green" BLUE)" "pair file: BLUE"
+eq copied "$(bg_get "$BG/green" STATE)" "pair file: a key saved again replaces the old value"
+eq 1 "$(grep -c '^STATE=' "$BG/green/$BG_FILE")" "pair file: one STATE line"
+eq '' "$(bg_get "$BG/blue" GREEN)" "pair file: missing file"
+echo '{"webserver_port": 8000, "redis_cache": "redis://127.0.0.1:13000", "dns_multitenant": true, "background_workers": 3, "maintenance_mode": 1}' >"$BG/blue/sites/common_site_config.json"
+echo '{"webserver_port": 8001, "redis_cache": "redis://127.0.0.1:13001"}' >"$BG/green/sites/common_site_config.json"
+copy_config "$BG/blue/sites/common_site_config.json" "$BG/green/sites/common_site_config.json" "$BENCH_SKIP_KEYS"
+GF=$BG/green/sites/common_site_config.json
+eq 8001 "$(bc_get "$GF" webserver_port)" "bench copy keeps the new bench's port"
+eq redis://127.0.0.1:13001 "$(bc_get "$GF" redis_cache)" "bench copy keeps the new bench's Redis"
+eq true "$(bc_get "$GF" dns_multitenant)" "bench copy brings dns_multitenant"
+eq 3 "$(bc_get "$GF" background_workers)" "bench copy brings the workers"
+bc_get "$GF" maintenance_mode >/dev/null && bad "maintenance mode copied" || ok
+echo '{"db_name": "_old", "db_password": "oldpw", "encryption_key": "k1", "host_name": "https://erp.example.com"}' >"$BG/blue/sites/s1/site_config.json"
+new_site_config "$BG/blue/sites/s1/site_config.json" "$BG/green/sites/s1/site_config.json"
+SF=$BG/green/sites/s1/site_config.json
+eq k1 "$(bc_get "$SF" encryption_key)" "site copy brings the encryption key"
+eq https://erp.example.com "$(bc_get "$SF" host_name)" "site copy brings host_name"
+n1=$(bc_get "$SF" db_name)
+[[ "$n1" =~ ^_[0-9a-f]{16}$ && "$n1" != _old ]] && ok || bad "site copy gets its own database name: $n1"
+[[ "$(bc_get "$SF" db_password)" != oldpw ]] && ok || bad "site copy gets its own database password"
+new_site_config "$BG/blue/sites/s1/site_config.json" "$SF"
+eq "$n1" "$(bc_get "$SF" db_name)" "copying again keeps the copy's database"
+
+# move_cron with a stub crontab; the new bench's path starts with the old one's.
+crontab() { if [[ "$1" == -l ]]; then cat "$TMP/bg-cron"; else cat >"$TMP/bg-cron"; fi; }
+printf '%s\n' "0 2 * * * cd /s && BENCH_PATH=/h/bench x # frappe-ops:backup:/h/bench" \
+	"0 3 * * * other job /h/bench-old" "*/10 * * * * cd /s && BENCH_PATH=/h/zz y # frappe-ops:status:/h/zz" >"$TMP/bg-cron"
+move_cron /h/bench /h/bench-v16 2>/dev/null
+eq "0 2 * * * cd /s && BENCH_PATH=/h/bench-v16 x # frappe-ops:backup:/h/bench-v16" "$(sed -n 1p "$TMP/bg-cron")" "cron job moved to the new bench"
+eq "0 3 * * * other job /h/bench-old" "$(sed -n 2p "$TMP/bg-cron")" "untagged line untouched"
+eq "*/10 * * * * cd /s && BENCH_PATH=/h/zz y # frappe-ops:status:/h/zz" "$(sed -n 3p "$TMP/bg-cron")" "other bench's job untouched"
+move_cron /h/bench-v16 /h/bench 2>/dev/null
+eq "0 2 * * * cd /s && BENCH_PATH=/h/bench x # frappe-ops:backup:/h/bench" "$(sed -n 1p "$TMP/bg-cron")" "and back again"
+unset -f crontab
+
+# --------------------------------------------------------------------------
 # End-to-end against a fake development bench: stub bench, MariaDB client, crontab and sudo.
 t "remove-bench.sh on a fake bench"
 if [[ "$(id -u)" -eq 0 ]]; then
@@ -877,6 +920,8 @@ STUB
 	rbench "$RBENCH" one.localhost two.localhost
 	rbench "$KEEP" other.localhost
 	printf '0 2 * * * /x/ops.sh backup # frappe-ops:backup:%s\n*/10 * * * * /x/ops.sh status # frappe-ops:status:%s\n0 3 * * * echo keep # frappe-ops:backup:%s\n' "$RBENCH" "$RBENCH" "$KEEP" >"$TMP/cron"
+	# A bench whose path starts with this one's (the new bench of a blue/green upgrade) keeps its line.
+	printf '0 4 * * * cd %s-v16 && echo keep2\n' "$RBENCH" >>"$TMP/cron"
 	mkdir -p "$FSS_STATE_DIR"; : >"$FSS_STATE_DIR/install-rb-bench.steps"
 
 	out=$(rb --bench "$RBENCH" --yes); rc=$?
@@ -898,7 +943,8 @@ STUB
 	[[ -f "$HOME/frappe-backups/rb-bench/two.localhost/site_config-final.json" ]] && ok || bad "site config kept with the backup"
 	grep -q 'DROP DATABASE IF EXISTS `_db_one`' "$TMP/rb.log" && grep -q "DROP USER IF EXISTS '_db_two'@'%'" "$TMP/rb.log" && ok || bad "databases and users dropped: $(cat "$TMP/rb.log")"
 	grep -q 'pw=rootpw' "$TMP/rb.log" && ok || bad "uses the MariaDB root password"
-	eq 1 "$(grep -c . "$TMP/cron")" "only the other bench's cron line is left"
+	eq 2 "$(grep -c . "$TMP/cron")" "only the other benches' cron lines are left"
+	grep -q 'keep2' "$TMP/cron" && ok || bad "a line naming rb-bench-v16 is not this bench's"
 	grep -q "$KEEP" "$TMP/cron" && ok || bad "kept the other bench's job"
 	[[ -e "$FSS_STATE_DIR/install-rb-bench.steps" ]] && bad "installer state left" || ok
 	grep -q 'supervisorctl\|nginx' "$TMP/rb.log" && bad "touched nginx/supervisor on a development bench" || ok

@@ -38,7 +38,7 @@ while (($#)); do
 	esac
 	shift
 done
-case "${ACTION:-update}" in update|upgrade|apps|migrate|build|quit) ;; *) die "Unknown action: $ACTION" ;; esac
+case "${ACTION:-update}" in update|upgrade|bluegreen|apps|migrate|build|quit) ;; *) die "Unknown action: $ACTION" ;; esac
 [[ -z "$UPGRADE_TO" || "${ACTION:-upgrade}" == upgrade ]] || die "--to only works with --action upgrade."
 [[ -n "$UPGRADE_TO" && -z "$ACTION" ]] && ACTION=upgrade
 
@@ -302,6 +302,7 @@ show_status
 [[ -n "$ACTION" ]] || choose ACTION "What do you want to do?" 1 \
 	"update|Pull latest changes on current branches, migrate all sites, rebuild, restart" \
 	"upgrade|Upgrade to another Frappe major version (e.g. v15 -> v16)" \
+	"bluegreen|Upgrade on a new bench next to this one, then switch (safest, instant way back)" \
 	"apps|Update only selected apps (and migrate all sites)" \
 	"migrate|Only run migrations on all sites" \
 	"build|Only rebuild assets" \
@@ -313,6 +314,7 @@ case "$ACTION" in
 		do_update
 		;;
 	upgrade) do_upgrade ;;
+	bluegreen) exec bash "$SCRIPT_DIR/bluegreen-upgrade.sh" "$BENCH" ;;
 	apps) do_apps ;;
 	migrate)
 		ensure_bench_redis "$BENCH"
