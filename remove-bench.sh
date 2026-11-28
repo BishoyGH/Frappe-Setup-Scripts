@@ -74,8 +74,21 @@ mapfile -t SITES < <(bench_sites "$BENCH")
 NAMES=()
 mapfile -t NAMES < <(mb_bench_names "$BENCH" | awk 'NF && !seen[$0]++')
 
+# name_used_elsewhere <name>: another bench has a site or domain of that name (for example the new
+# bench of a blue/green upgrade, which took over the old bench's sites and certificates).
+name_used_elsewhere() {
+	local o names
+	while IFS= read -r o; do
+		[[ -n "$o" ]] || continue
+		names=$(mb_bench_names "$o")
+		grep -qxF "$1" <<<"$names" && return 0
+	done < <(mb_other_benches "$BENCH")
+	return 1
+}
+SHARED_NAMES=()
 CERTS=()
 for n in "${NAMES[@]}"; do
+	if name_used_elsewhere "$n"; then SHARED_NAMES+=("$n"); continue; fi
 	[[ -d "/etc/letsencrypt/live/$n" ]] && CERTS+=("$n")
 done
 
@@ -91,7 +104,8 @@ if command -v crontab >/dev/null 2>&1; then
 		[[ -z "$line" || "$line" == \#* ]] && continue
 		if [[ "$line" =~ \#\ frappe-ops:[A-Za-z0-9_-]+:(.*)$ ]] && [[ "${BASH_REMATCH[1]}" == "$BENCH" ]]; then
 			CRON_TAGGED+=("$line")
-		elif [[ "$line" == *"$BENCH"* ]]; then
+		# The path on its own, not as the start of another one (/home/x/bench-v16 is not /home/x/bench).
+		elif [[ "$line" =~ (^|[^A-Za-z0-9._/-])"$BENCH"([^A-Za-z0-9._-]|$) ]]; then
 			CRON_OTHER+=("$line")
 		fi
 	done < <(crontab -l 2>/dev/null || true)
@@ -100,6 +114,7 @@ fi
 HOSTS_LINES=()
 for n in "${NAMES[@]}"; do
 	# Only exact "127.0.0.1 <site>" lines, as bench add-to-hosts writes them.
+	[[ " ${SHARED_NAMES[*]} " == *" $n "* ]] && continue
 	grep -qE "^127\.0\.0\.1[[:space:]]+${n//./\\.}[[:space:]]*$" /etc/hosts 2>/dev/null && HOSTS_LINES+=("$n")
 done
 
@@ -135,6 +150,15 @@ mapfile -t PIDS < <(bench_pids)
 
 OTHER_BENCHES=()
 mapfile -t OTHER_BENCHES < <(mb_other_benches "$BENCH")
+# Another bench writing its backups into the same folder (the new bench of a blue/green upgrade).
+BACKUPS_SHARED=''
+for o in "${OTHER_BENCHES[@]}"; do
+	if [[ "$(sed -n 's/^BACKUP_DIR=//p' "$(ops_conf_path "$o")" 2>/dev/null | tail -1)" == "$(printf '%q' "$BACKUP_DIR")" ]]; then BACKUPS_SHARED=$o; fi
+done
+if ((DELETE_BACKUPS)) && [[ -n "$BACKUPS_SHARED" ]]; then
+	warn "$BACKUP_DIR is also the backup folder of $BACKUPS_SHARED; it is kept."
+	DELETE_BACKUPS=0
+fi
 
 plan=$(
 	printf '   %-22s %s\n' "Bench" "$BENCH ($( ((PROD)) && echo production || echo development), $(du -sh "$BENCH" 2>/dev/null | cut -f1))"
@@ -148,6 +172,7 @@ plan=$(
 		printf '   %-22s %s\n' "Sites" "(none)"
 	fi
 	((${#PROD_FILES[@]})) && printf '   %-22s %s\n' "nginx / supervisor" "${PROD_FILES[*]}"
+	((${#SHARED_NAMES[@]})) && printf '   %-22s %s\n' "Kept, used elsewhere" "${SHARED_NAMES[*]} (another bench serves these names: their certificates stay)"
 	((${#CERTS[@]})) && printf '   %-22s %s\n' "Certificates" "${CERTS[*]}$( ((KEEP_CERTS)) && echo ' (kept: --keep-certs)')"
 	((${#CRON_TAGGED[@]})) && printf '   %-22s %s\n' "Cron jobs" "${#CRON_TAGGED[@]} backup/health job(s) of this bench"
 	((${#CRON_OTHER[@]})) && printf '   %-22s %s\n' "Other cron lines" "${#CRON_OTHER[@]} that mention $BENCH (asked)"

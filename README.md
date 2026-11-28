@@ -20,6 +20,7 @@ main menu. The questions appear as dialog boxes (arrow keys, Space to tick, Ente
 | `manage-sites.sh` | Create, migrate, back up, restore and remove sites; install or uninstall apps; get new apps; copy a site to staging; set the default site; HTTPS / developer mode; start a custom app |
 | `bench-config.sh` | View and change bench settings (workers, ports, developer mode, maintenance mode, Redis, nginx), bench-wide or per site, and restart when needed |
 | `ops.sh` | Production operations: scheduled backups with retention and encrypted offsite copies, restore (also from another server), weekly test restores of the newest backups, update alerts or unattended updates in a maintenance window, rollback of a failed update, health checks with alerts, firewall/fail2ban/MariaDB tuning, custom domains and certificate renewal |
+| `bluegreen-upgrade.sh` | Upgrades to a new Frappe major version on a second bench, copies the sites, switches nginx over, and can switch back in seconds |
 | `remove-bench.sh` | Removes a bench cleanly: a final backup, then its databases, services, cron jobs, certificates and files |
 | `get.sh` | The one-line installer above |
 
@@ -424,6 +425,48 @@ next to production). Each bench gets its own ports, Redis, supervisor programs a
   services, the site is moved to the next free port (`nginx_port` in its `site_config.json`), and
   `manage-sites.sh` lists which port each site is on after a change.
 
+## Blue/green upgrades (`bluegreen-upgrade.sh`)
+
+`update-bench.sh` → upgrade changes a bench in place and rolls back from a restore point if something
+fails. A blue/green upgrade never touches the old bench: it builds a second bench on the new version,
+copies every site into it, and only then switches nginx. Going back is a nginx switch, not a restore.
+
+```bash
+./bluegreen-upgrade.sh ~/frappe-bench                       # v15 -> v16 (the next major), switch at the end
+./bluegreen-upgrade.sh --no-switch ~/frappe-bench           # build and copy only; try it on its own ports
+./bluegreen-upgrade.sh switch --bench ~/frappe-bench-v16    # copy the sites again, then switch
+./bluegreen-upgrade.sh back   --bench ~/frappe-bench-v16    # back to the old bench
+./bluegreen-upgrade.sh status --bench ~/frappe-bench-v16
+```
+
+Also `update-bench.sh` → bluegreen. Options: `--to BRANCH` (default: the next major version),
+`--name NAME` (default `<old>-v<major>`), `--yes` (with `DB_ROOT_PASSWORD` set).
+
+1. **New bench** `~/<old>-v16`: Python and Node for the new version, `bench init`, its own free ports
+   (see [Several benches](#several-benches-on-one-machine)), the old bench's settings (workers, DNS
+   multitenancy, mail, ...; not its ports or Redis), and every app on the branch that matches the new
+   version. An app without a git remote is cloned from the old bench. If a step fails, run the same
+   command again: it continues where it stopped.
+2. **Copy** (production: with the old bench in maintenance mode): every site is backed up with its
+   files, restored into the new bench under a **new database** (the old database is never changed),
+   with the same `site_config.json` (encryption key, domains, certificates), then migrated and
+   checked. On a bench that serves sites by port, each site keeps its port.
+3. **Switch** (production): the new bench starts under supervisor and must answer on its own web port,
+   then nginx is pointed at it and every site must answer through nginx. If anything fails, nginx goes
+   back to the old bench, which leaves maintenance mode and is live again. Once the new bench answers,
+   the old one is stopped (its files stay) and the `ops.sh` jobs (backups, health checks) move to the
+   new bench with its settings.
+
+The downtime is the time to back up, restore and migrate the sites; try first with `--no-switch` to
+know how long that takes. `back` switches nginx back to the old bench (after backing up the new
+bench's sites): changes made on the new version since the switch are not carried back, because a newer
+Frappe database cannot be loaded into the older version. When you are happy with the new bench, remove
+the old one with `./remove-bench.sh --bench ~/frappe-bench`; it keeps the certificates, backups and
+names the new bench uses. Development benches are copied but not switched: both keep their own ports,
+so run `bench start` in whichever you want.
+
+The disk needs room for a second bench and a copy of each database.
+
 ## Removing a bench (`remove-bench.sh`)
 
 ```bash
@@ -516,6 +559,15 @@ must bring back the v15 code, Python 3.11, Node 18 and the database (a ToDo crea
 must still be there) with the site answering again. The same upgrade then runs without the failure and
 must leave the bench on v16.
 
+The blue/green jobs (`tests/container-bluegreen.sh`, Ubuntu 24.04 production and Ubuntu 26.04
+development) install v15, add a ToDo, and run `bluegreen-upgrade.sh --to version-16`. The new bench must
+hold the ToDo in its own database on v16 with the same encryption key, while the old database stays on
+v15. In production nginx must serve the new bench (checked with a file only that bench has), then
+`back` must bring the old bench back out of maintenance mode, `switch` must go to v16 again, and after
+`remove-bench.sh` removes the old bench the new one must still answer. Every install job also ends by
+removing its bench with `remove-bench.sh` and checking that its database, services, cron lines and
+files are gone.
+
 To keep CI fast, the install jobs cache what apt/pacman, uv, pip and yarn download (one cache per distro,
 renewed monthly and when `lib/prereqs.sh` or `lib/apps.sh` change); every package is still installed and
 every bench still built from scratch. The weekly run uses no cache, so it also catches upstream changes
@@ -535,6 +587,7 @@ update-bench.sh     update / upgrade a bench
 manage-sites.sh     site management
 bench-config.sh     bench settings (common_site_config.json / site_config.json)
 ops.sh              backups, backup checks, restore, rollback, updates, health checks, hardening, domains
+bluegreen-upgrade.sh  major upgrade on a second bench, then switch nginx (and back)
 remove-bench.sh     remove a bench (final backup, databases, services, cron, certificates, files)
 lib/common.sh       prompts, OS detection, services, bench helpers
 lib/ui.sh           dialog boxes (whiptail/dialog) with plain fallback, validation, passwords, progress, summary box
@@ -542,6 +595,7 @@ lib/preflight.sh    system checks (memory, disk, ports, network, DNS) and swap f
 lib/prereqs.sh      packages, MariaDB, wkhtmltopdf, uv/Python, nvm/Node, bench, nginx/supervisor
 lib/benchconfig.sh  known bench settings, reading/writing the config JSON, value checks
 lib/multibench.sh   ports and host names that must not clash between benches
+lib/bluegreen.sh    blue/green pairs: pair file, copying configs, moving cron jobs
 lib/apps.sh         official app catalog, dependencies, branch matching
 lib/ops.sh          backup sets and checks, offsite (rclone), restore points and rollback, upstream commits, health checks, cron
 lib/unattended.sh   preset answers (flags / answers file) and resumable steps

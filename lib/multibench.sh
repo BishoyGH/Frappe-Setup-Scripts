@@ -19,12 +19,17 @@ MB_PORT_KEYS=(webserver_port socketio_port file_watcher_port redis_cache redis_q
 
 _mb_real() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"; }
 
-# mb_other_benches <bench>: every other bench on this machine.
+# mb_other_benches <bench>: every other bench on this machine. MB_IGNORE_BENCH names one more bench to
+# leave out (a bench that is being replaced, during a blue/green switch).
 mb_other_benches() {
-	local me other
+	local me other other_real skip=''
 	me=$(_mb_real "$1")
+	[[ -n "${MB_IGNORE_BENCH:-}" ]] && skip=$(_mb_real "$MB_IGNORE_BENCH")
 	while IFS= read -r other; do
-		[[ -n "$other" && "$(_mb_real "$other")" != "$me" ]] && printf '%s\n' "$other"
+		[[ -n "$other" ]] || continue
+		other_real=$(_mb_real "$other")
+		[[ "$other_real" == "$me" || "$other_real" == "$skip" ]] && continue
+		printf '%s\n' "$other"
 	done < <(find_benches)
 	return 0
 }
