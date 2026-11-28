@@ -26,7 +26,7 @@ step() { printf '\n\033[1;36m======== %s\033[0m\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 step "Install $FROM ($MODE)"
-FRAPPE_BRANCH=$FROM bash "$SRC/tests/container-install.sh" "$MODE"
+CI_KEEP_BENCH=1 FRAPPE_BRANCH=$FROM bash "$SRC/tests/container-install.sh" "$MODE"
 
 # A person running update-bench.sh types their sudo password; the CI user has none.
 echo 'frappe ALL=(ALL:ALL) NOPASSWD: ALL' >/etc/sudoers.d/zz-ci-update && chmod 440 /etc/sudoers.d/zz-ci-update
