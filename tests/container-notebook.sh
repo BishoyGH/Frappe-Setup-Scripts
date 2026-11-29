@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end test of notebook.sh in a fresh ubuntu:22.04 container, the base system of Google Colab
-# and Kaggle: root, no systemd, a machine that is thrown away. Run twice, in two containers that
+# End-to-end test of notebook.sh in a fresh Ubuntu container (24.04 like Google Colab, 22.04 like
+# Kaggle): root, no systemd, a machine that is thrown away. Run twice, in two containers that
 # share the snapshot folder (see .github/workflows/ci.yml):
 #
 #   install   notebook.sh up (new bench), check the site, add a custom app from git, write a value
