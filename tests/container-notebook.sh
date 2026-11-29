@@ -20,7 +20,8 @@ SRC=${SRC:-/src}
 STORE=${STORE:-/store}
 SITE=dev.localhost
 export FSS_LOG_DIR=${FSS_LOG_DIR:-/logs} NO_COLOR=1
-export DB_ROOT_PASSWORD=ci-db-root-pw ADMIN_PASSWORD=ci-admin-pw
+# No DB_ROOT_PASSWORD / ADMIN_PASSWORD: like a notebook without secrets, notebook.sh generates them.
+unset DB_ROOT_PASSWORD ADMIN_PASSWORD
 # Look like Colab (platform detection), but keep snapshots in /store instead of Google Drive.
 export COLAB_RELEASE_TAG=ci-fake-colab
 mkdir -p "$FSS_LOG_DIR" && chmod 777 "$FSS_LOG_DIR"
@@ -50,6 +51,10 @@ if [[ "$PHASE" == install ]]; then
 	nbsh up --frappe-branch "${FRAPPE_BRANCH:-latest}" --site "$SITE" --no-tunnel --no-watch --store "$STORE"
 	check_site
 	nbsh status
+	admin_pw=$(nbsh credentials 2>/dev/null | sed -n 's/^ADMIN_PASSWORD=//p')
+	[[ -n "$admin_pw" ]] || fail "notebook.sh credentials shows no generated Administrator password"
+	curl -fsS -m 20 -X POST "http://127.0.0.1:$(port)/api/method/login" --data-urlencode usr=Administrator \
+		--data-urlencode "pwd=$admin_pw" | grep -q 'Logged In' || fail "cannot log in with the generated Administrator password"
 
 	step "2/4 app: a custom app from a git repository"
 	# A minimal Frappe app with a whitelisted method, committed to a local repository.
@@ -98,7 +103,8 @@ EOF
 	tar -tzf "$snap" | grep -q '\.git-credentials$' && fail "the snapshot contains git credentials"
 	ls -lh "$STORE"
 	nbsh stop
-	grep -rl 'ci-admin-pw\|ci-db-root-pw' "$FSS_LOG_DIR" && fail "a password leaked into the logs"
+	db_pw=$(nbsh credentials 2>/dev/null | sed -n 's/^DB_ROOT_PASSWORD=//p')
+	grep -rlF -e "$admin_pw" -e "$db_pw" "$FSS_LOG_DIR" /root/frappe-setup-logs /home/frappe/frappe-setup-logs && fail "a password leaked into the logs"
 	echo "Install phase passed."
 	exit 0
 fi

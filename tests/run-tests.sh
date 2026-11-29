@@ -1296,6 +1296,25 @@ NB_USER=frappe NB_BENCH=/home/frappe/b NB_SITE=s.localhost NB_STORE=/x NB_WATCH=
 eq 600 "$(stat -c %a "$TMP/nb.conf")" "settings file is private"
 eq "frappe|/home/frappe/b|other.localhost|0" "$(NB_USER='' NB_BENCH='' NB_SITE=other.localhost NB_STORE='' NB_WATCH=''; nb_load_conf "$TMP/nb.conf"; echo "$NB_USER|$NB_BENCH|$NB_SITE|$NB_WATCH|$NB_STORE" | sed 's/|[^|]*$//')" "loaded, the environment wins"
 
+t "notebook: generated install passwords"
+(
+	NB_HOME="$TMP/pwhome" NB_USER=$(id -un) NB_SITE=dev.localhost BENCH_NAME=frappe-bench
+	unset DB_ROOT_PASSWORD ADMIN_PASSWORD
+	ensure_install_passwords 2>/dev/null
+	pwf=$(nb_password_file)
+	[[ ${#DB_ROOT_PASSWORD} -ge 16 && ${#ADMIN_PASSWORD} -ge 16 ]] && ok || bad "generated and exported"
+	eq "$DB_ROOT_PASSWORD" "$(sed -n 's/^DB_ROOT_PASSWORD=//p' "$pwf")" "saved"
+	eq 600 "$(stat -c %a "$pwf")" "password file is private"
+	first=$ADMIN_PASSWORD
+	unset DB_ROOT_PASSWORD ADMIN_PASSWORD
+	ensure_install_passwords 2>/dev/null
+	eq "$first" "$ADMIN_PASSWORD" "a re-run reuses the saved password"
+	ADMIN_PASSWORD=from-secret DB_ROOT_PASSWORD=db-secret ensure_install_passwords 2>/dev/null
+	eq "$first" "$(sed -n 's/^ADMIN_PASSWORD=//p' "$pwf")" "secrets win and the file is left alone"
+	echo "PASS=$PASS FAIL=$FAIL" >"$TMP/pw-counts"
+)
+eval "$(cat "$TMP/pw-counts")"
+
 t "notebook.sh argument handling"
 fails bash "$ROOT/notebook.sh" bogus
 fails bash "$ROOT/notebook.sh" app

@@ -386,6 +386,7 @@ cmd_install() {
 	is_root && ensure_user
 	local -a urls=()
 	((${#APP_URLS[@]})) && mapfile -t urls < <(setup_git_token "${APP_URLS[@]}")
+	ensure_install_passwords
 	local conf branches=''
 	conf=$(mktemp "${TMPDIR:-/tmp}/fss-notebook-XXXXXX.conf")
 	on_exit "rm -f '$conf'"
@@ -623,11 +624,14 @@ cmd_logs() {
 }
 
 cmd_credentials() {
-	local f="$NB_HOME/.frappe-credentials/$BENCH_NAME.txt"
-	if [[ -r "$f" ]]; then
-		echo "Do not share or save a notebook with this output." >&2
+	local f found=0
+	for f in "$(nb_password_file)" "$NB_HOME/.frappe-credentials/$BENCH_NAME.txt"; do
+		[[ -r "$f" ]] || continue
+		((found)) || echo "Do not share or save a notebook with this output." >&2
+		found=1
 		cat "$f"
-	else
+	done
+	if ((!found)); then
 		echo "No generated passwords for $BENCH_NAME (you set them yourself, e.g. ADMIN_PASSWORD from the notebook's secrets)."
 	fi
 }
