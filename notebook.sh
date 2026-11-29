@@ -158,7 +158,7 @@ nb_load_conf "$NB_CONF"
 if [[ -z "$NB_USER" ]]; then
 	if is_root; then NB_USER=frappe; else NB_USER=$(id -un); fi
 fi
-NB_HOME=${FSS_NB_HOME:-$(getent passwd "$NB_USER" 2>/dev/null | cut -d: -f6)}
+NB_HOME=${FSS_NB_HOME:-$(getent passwd "$NB_USER" 2>/dev/null | cut -d: -f6 || true)}
 [[ -n "$NB_HOME" ]] || NB_HOME="/home/$NB_USER"
 if [[ -n "$OPT_BENCH" ]]; then NB_BENCH="$NB_HOME/$OPT_BENCH"; fi
 NB_BENCH=${NB_BENCH:-$NB_HOME/frappe-bench}
