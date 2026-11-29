@@ -22,6 +22,7 @@ main menu. The questions appear as dialog boxes (arrow keys, Space to tick, Ente
 | `ops.sh` | Production operations: scheduled backups with retention and encrypted offsite copies, restore (also from another server), weekly test restores of the newest backups, update alerts or unattended updates in a maintenance window, rollback of a failed update, health checks with alerts, firewall/fail2ban/MariaDB tuning, custom domains and certificate renewal |
 | `bluegreen-upgrade.sh` | Upgrades to a new Frappe major version on a second bench, copies the sites, switches nginx over, and can switch back in seconds |
 | `remove-bench.sh` | Removes a bench cleanly: a final backup, then its databases, services, cron jobs, certificates and files |
+| `notebook.sh` + [`notebooks/frappe-dev.ipynb`](notebooks/frappe-dev.ipynb) | A throwaway **development** bench in Google Colab or Kaggle: install (or restore a snapshot), your own app from git, `bench start` in the background, a link to the site, snapshots to Google Drive or `/kaggle/working` (see [Notebooks](#notebooks-google-colab-and-kaggle)) |
 | `get.sh` | The one-line installer above |
 
 ## Supported systems
@@ -495,6 +496,57 @@ other benches still use), MariaDB, Redis, nginx and everything else other benche
 are not touched. When the last production bench of the user goes, it offers to remove the sudoers
 file that `bench setup sudoers` added. Restore a removed site into another bench with `./ops.sh restore`.
 
+## Notebooks (Google Colab and Kaggle)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/BishoyGH/Frappe-Setup-Scripts/blob/main/notebooks/frappe-dev.ipynb)
+On Kaggle: **File > Import Notebook > GitHub**, then `BishoyGH/Frappe-Setup-Scripts`, `notebooks/frappe-dev.ipynb`
+(and turn on **Settings > Internet**).
+
+**For development only.** The notebook gives you a bench to try Frappe or work on an app without a machine
+of your own. The VM is deleted when the session ends, the site runs on the development server, and a tunnel
+address is public.
+
+The notebook is a thin layer over `notebook.sh`, which you can also run yourself in any root shell without
+systemd (a container, a CI job):
+
+```bash
+./notebook.sh up --app-url https://github.com/me/my_app --app-branch develop   # install or restore, app, start, tunnel
+./notebook.sh save                    # snapshot to persistent storage
+./notebook.sh app --app-url URL       # add another app (GIT_TOKEN for private repositories)
+./notebook.sh bench --site dev.localhost migrate
+./notebook.sh status | stop | restart | logs | tunnel --stop | autosave --every 30 | credentials
+```
+
+What it does:
+
+- **Install**: `install.sh` in development mode, unattended (MariaDB, Redis, uv Python and nvm Node matched to
+  the Frappe version, `bench init`, the site in developer mode, your app). Colab and Kaggle run as root, so the
+  bench belongs to a user `frappe`, as on a VPS. Ports already taken (Colab's Jupyter listens on 9000, the
+  default socket.io port) are moved automatically.
+- **Your app**: `bench get-app` + `install-app` through `manage-sites.sh install-app`. For a private
+  repository, store an access token as the notebook secret `GIT_TOKEN` (Colab: Secrets; Kaggle: Add-ons >
+  Secrets). It goes to git's credential store of the `frappe` user (so `git pull`/`git push` in the app work
+  too), is masked in the output and logs, and is never written into a remote URL or a snapshot.
+- **Start**: `bench start` in the background with its own Procfile: Redis started separately, the web server
+  pinned to the site (so it answers on the proxy's or tunnel's host name), `bench watch` optional (`--no-watch`).
+- **Open**: on Colab, the notebook prints Colab's built-in proxy link (works only in your browser). Elsewhere,
+  or with `TUNNEL = "cloudflare"`, a Cloudflare quick tunnel (`*.trycloudflare.com`, no account), and the
+  site's `host_name` is set to it. Live updates (socket.io) do not pass through either.
+- **Snapshots**: the `frappe` user's home (the bench and your uncommitted work, Python, Node, the bench CLI,
+  generated passwords) plus the MariaDB data, copied while it runs with `mariadb-backup`, and an SQL dump of
+  each site as a fallback. Colab: `MyDrive/frappe-notebook` on Google Drive; Kaggle: `/kaggle/working/frappe-notebook`
+  (kept when you save a version or with **Settings > Persistence > Files**; snapshots in an attached dataset,
+  `/kaggle/input/*/`, are found too). `up` restores the newest snapshot on a new VM: the system packages are
+  installed again (a few minutes), then everything is unpacked. Two snapshots are kept (`save --keep N`);
+  `autosave --every MINUTES` saves in the background.
+
+Limits and terms: Colab sessions last up to 12 hours (often less on the free tier) and end after about 90 idle
+minutes; Kaggle sessions up to 12 hours. Colab's free tier does not allow web services unrelated to interactive
+use or connecting to remote proxies (see the [Colab FAQ](https://research.google.com/colaboratory/faq.html)),
+which is why the notebook uses Colab's own proxy there by default. Cloudflare quick tunnels are meant for
+testing and development, with no uptime guarantee. Check the terms that apply to you, and stop the tunnel when
+you are done (`./notebook.sh tunnel --stop`).
+
 ## Unattended installs
 
 Every question can be answered in advance, with flags or with an answers file
@@ -568,6 +620,14 @@ v15. In production nginx must serve the new bench (checked with a file only that
 removing its bench with `remove-bench.sh` and checking that its database, services, cron lines and
 files are gone.
 
+The notebook job (`tests/container-notebook.sh`, Ubuntu 22.04 like Colab and Kaggle, as root without
+systemd) runs `notebook.sh up`, checks the site (also with a foreign host name, as through a tunnel), adds a
+custom app from a local git repository and calls its whitelisted method, writes a value to the database and
+saves a snapshot. A second, brand-new container must then restore that snapshot with `notebook.sh up`
+(not install again) and serve the app's code and the value. It also tries a real Cloudflare tunnel, without
+failing when that outside service is unreachable. Google Drive, the Colab/Kaggle secrets and Colab's proxy can
+only be tried on Colab and Kaggle themselves.
+
 To keep CI fast, the install jobs cache what apt/pacman, uv, pip and yarn download (one cache per distro,
 renewed monthly and when `lib/prereqs.sh` or `lib/apps.sh` change); every package is still installed and
 every bench still built from scratch. The weekly run uses no cache, so it also catches upstream changes
@@ -589,6 +649,8 @@ bench-config.sh     bench settings (common_site_config.json / site_config.json)
 ops.sh              backups, backup checks, restore, rollback, updates, health checks, hardening, domains
 bluegreen-upgrade.sh  major upgrade on a second bench, then switch nginx (and back)
 remove-bench.sh     remove a bench (final backup, databases, services, cron, certificates, files)
+notebook.sh         development bench in a Colab/Kaggle notebook: install/restore, app, background bench start, tunnel, snapshots
+notebooks/          the Colab/Kaggle notebook (frappe-dev.ipynb)
 lib/common.sh       prompts, OS detection, services, bench helpers
 lib/ui.sh           dialog boxes (whiptail/dialog) with plain fallback, validation, passwords, progress, summary box
 lib/preflight.sh    system checks (memory, disk, ports, network, DNS) and swap file
@@ -600,6 +662,7 @@ lib/apps.sh         official app catalog, dependencies, branch matching
 lib/ops.sh          backup sets and checks, offsite (rclone), restore points and rollback, upstream commits, health checks, cron
 lib/unattended.sh   preset answers (flags / answers file) and resumable steps
 lib/resources.sh    disk/memory watchdog, Windows drive checks and other WSL helpers
+lib/notebook.sh     notebook helpers: platform, storage, git tokens, Procfile, tunnel, snapshots
 examples/           sample answers file for unattended installs
 tests/              unit tests and the container install test used by CI
 ```

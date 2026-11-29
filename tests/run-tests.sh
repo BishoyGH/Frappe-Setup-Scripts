@@ -26,6 +26,8 @@ mkdir -p "$HOME"
 . "$ROOT/lib/multibench.sh"
 # shellcheck source=lib/bluegreen.sh
 . "$ROOT/lib/bluegreen.sh"
+# shellcheck source=lib/notebook.sh
+. "$ROOT/lib/notebook.sh"
 
 PASS=0 FAIL=0 CURRENT=''
 t() { CURRENT=$1; }
@@ -633,6 +635,7 @@ esac
 exit 0
 STUB
 	chmod +x "$TMP/bin/bench"
+	cp "$TMP/bin/bench" "$TMP/bench-sites-stub"  # notebook.sh tests below reuse it (later tests replace bin/bench)
 	mkbench() { # mkbench <dir> <site...>
 		local d=$1 s; shift
 		rm -rf "$d"; mkdir -p "$d/apps" "$d/sites"
@@ -1226,6 +1229,198 @@ STUB
 	out=$(ops schedule --updates sometimes); [[ "$out" == *"none, notify or auto"* ]] && ok || bad "bad --updates value: $out"
 	ops schedule --remove >/dev/null
 	eq 0 "$(grep -c frappe-ops "$OPS_CRON")" "--remove clears every job"
+fi
+
+# --------------------------------------------------------------------------
+t "notebook: platform and storage"
+eq colab "$(env -u KAGGLE_KERNEL_RUN_TYPE COLAB_RELEASE_TAG=release-colab_20261101 bash -c ". '$ROOT/lib/common.sh'; . '$ROOT/lib/notebook.sh'; nb_platform")" "Colab by its environment"
+eq kaggle "$(env -u COLAB_RELEASE_TAG KAGGLE_KERNEL_RUN_TYPE=Interactive bash -c ". '$ROOT/lib/common.sh'; . '$ROOT/lib/notebook.sh'; nb_platform")" "Kaggle by its environment"
+eq colab "$(FSS_NB_PLATFORM=colab nb_platform)" "override"
+eq /content/drive/MyDrive/frappe-notebook "$(nb_default_store colab)"
+eq /kaggle/working/frappe-notebook "$(nb_default_store kaggle)"
+eq "$HOME/frappe-notebook" "$(nb_default_store generic)"
+out=$(FSS_NB_DRIVE="$TMP/no-drive" nb_store_problem colab "$TMP/no-drive/frappe-notebook")
+[[ "$out" == *"Drive is not mounted"* ]] && ok || bad "unmounted Drive: $out"
+mkdir -p "$TMP/drive"
+eq '' "$(FSS_NB_DRIVE="$TMP/drive" nb_store_problem colab "$TMP/drive/frappe-notebook")" "mounted Drive"
+[[ "$(nb_store_problem generic /nonexistent/a/b)" == *"does not exist"* ]] && ok || bad "missing parent"
+
+t "notebook: snapshots"
+NBS="$TMP/nbstore"; mkdir -p "$NBS" "$TMP/kin/my-dataset"
+for s in 20261101-100000 20261102-100000 20261103-100000; do : >"$NBS/$(nb_snapshot_name frappe-bench "$s")"; done
+: >"$NBS/frappe-other-20261109-100000.tar.gz"
+: >"$TMP/kin/my-dataset/frappe-frappe-bench-20261105-100000.tar.gz"
+eq frappe-frappe-bench-20261103-100000.tar.gz "$(basename "$(nb_snapshot_candidates generic "$NBS" frappe-bench | head -1)")" "newest first, other benches ignored"
+eq 3 "$(nb_snapshot_candidates generic "$NBS" frappe-bench | grep -c .)" "only this bench"
+eq "$TMP/kin/my-dataset/frappe-frappe-bench-20261105-100000.tar.gz" "$(FSS_NB_KAGGLE_INPUT="$TMP/kin" nb_snapshot_candidates kaggle "$NBS" frappe-bench | head -1)" "Kaggle datasets count"
+nb_prune_snapshots "$NBS" frappe-bench 2 2>/dev/null
+eq "frappe-frappe-bench-20261102-100000.tar.gz frappe-frappe-bench-20261103-100000.tar.gz" "$(cd "$NBS" && ls frappe-frappe-bench-* | tr '\n' ' ' | sed 's/ $//')" "keeps the newest two"
+[[ -f "$NBS/frappe-other-20261109-100000.tar.gz" ]] && ok || bad "prune leaves other benches alone"
+eq 2 "$(nb_manifest_value $'a=1\nb=2\nbench=/x' b)" "manifest value"
+
+t "notebook: git tokens"
+eq github.com "$(nb_git_host https://github.com/me/app.git)"
+eq gitlab.example.com "$(nb_git_host https://user:t@GitLab.example.com:8443/g/app)"
+nb_git_host git@github.com:me/app.git >/dev/null && bad "ssh URLs have no https host" || ok
+eq x-access-token "$(nb_token_user github.com)"
+eq oauth2 "$(nb_token_user gitlab.com)"
+eq x-token-auth "$(nb_token_user bitbucket.org)"
+eq git "$(nb_token_user git.example.com)"
+eq me "$(GIT_TOKEN_USER=me nb_token_user github.com)"
+eq 'https://x-access-token:ghp_a%2Fb%40c@github.com' "$(nb_credential_line https://github.com/me/app ghp_a/b@c)" "token is URL-encoded"
+eq https://github.com/me/app "$(nb_strip_url_credentials https://x-access-token:tok@github.com/me/app)"
+eq https://github.com/me/app "$(nb_strip_url_credentials https://github.com/me/app)"
+eq tok "$(nb_url_token https://x-access-token:tok@github.com/me/app)"
+eq tok "$(nb_url_token https://tok@github.com/me/app)"
+nb_url_token https://github.com/me/app >/dev/null && bad "no token in a plain URL" || ok
+CREDS="$TMP/nb-git-credentials"
+printf 'https://u:old@github.com\nhttps://u:keep@gitlab.com\n' >"$CREDS"
+nb_store_credential "$CREDS" https://github.com/me/app new 2>/dev/null
+eq $'https://u:keep@gitlab.com\nhttps://x-access-token:new@github.com' "$(cat "$CREDS")" "replaces the host's line, keeps the others"
+eq 600 "$(stat -c %a "$CREDS")" "credentials file is private"
+fails nb_store_credential "$CREDS" git@github.com:me/app.git tok
+
+t "notebook: Procfile, tunnel address, settings"
+printf '%s\n' 'redis_cache: redis-server config/redis_cache.conf' 'redis_queue: redis-server config/redis_queue.conf' \
+	'web: bench serve  --port 8001' 'socketio: /usr/bin/node apps/frappe/socketio.js' 'watch: bench watch' \
+	'schedule: bench schedule' 'worker: bench worker 1>> logs/worker.log 2>> logs/worker.error.log' >"$TMP/Procfile"
+eq $'web: bench --site dev.localhost serve  --port 8001\nsocketio: /usr/bin/node apps/frappe/socketio.js\nwatch: bench watch\nschedule: bench schedule\nworker: bench worker 1>> logs/worker.log 2>> logs/worker.error.log' \
+	"$(nb_procfile "$TMP/Procfile" dev.localhost 1)" "no Redis, web pinned to the site"
+nb_procfile "$TMP/Procfile" dev.localhost 0 | grep -q '^watch:' && bad "--no-watch drops bench watch" || ok
+printf '%s\n' 'INF Requesting new quick Tunnel on trycloudflare.com...' \
+	'INF |  https://fancy-words-here-1234.trycloudflare.com  |' 'INF Registered tunnel connection' >"$TMP/tunnel.log"
+eq https://fancy-words-here-1234.trycloudflare.com "$(nb_tunnel_url "$TMP/tunnel.log")" "address from the cloudflared log"
+: >"$TMP/tunnel-empty.log"
+nb_tunnel_url "$TMP/tunnel-empty.log" >/dev/null && bad "no address yet" || ok
+NB_USER=frappe NB_BENCH=/home/frappe/b NB_SITE=s.localhost NB_STORE=/x NB_WATCH=0 nb_save_conf "$TMP/nb.conf"
+eq 600 "$(stat -c %a "$TMP/nb.conf")" "settings file is private"
+eq "frappe|/home/frappe/b|other.localhost|0" "$(NB_USER='' NB_BENCH='' NB_SITE=other.localhost NB_STORE='' NB_WATCH=''; nb_load_conf "$TMP/nb.conf"; echo "$NB_USER|$NB_BENCH|$NB_SITE|$NB_WATCH|$NB_STORE" | sed 's/|[^|]*$//')" "loaded, the environment wins"
+
+t "notebook.sh argument handling"
+fails bash "$ROOT/notebook.sh" bogus
+fails bash "$ROOT/notebook.sh" app
+fails bash "$ROOT/notebook.sh" up --app-url not-a-url
+fails bash "$ROOT/notebook.sh" up --site 'bad site'
+fails bash "$ROOT/notebook.sh" up --bench ../x
+fails bash "$ROOT/notebook.sh" save --keep 0
+fails bash "$ROOT/notebook.sh" up --app-url https://a/b --app-url https://a/c --app-branch main
+out=$(bash "$ROOT/notebook.sh" --help); [[ "$out" == *autosave* && "$out" == *GIT_TOKEN* ]] && ok || bad "--help lists commands and secrets"
+
+# The notebook itself: valid JSON, Python that compiles, and only commands notebook.sh knows.
+t "notebooks/frappe-dev.ipynb"
+python3 -I - "$ROOT/notebooks/frappe-dev.ipynb" "$ROOT/notebook.sh" <<'PY' && ok || bad "notebook check failed"
+import ast, json, re, sys
+nb = json.load(open(sys.argv[1]))
+assert nb["nbformat"] == 4, "nbformat 4"
+script = open(sys.argv[2]).read()
+known = set(re.search(r'\n\tup\|install\|[^)]*\)', script).group(0).strip().rstrip(")").split("|"))
+cmds = set()
+for cell in nb["cells"]:
+    src = "".join(cell["source"])
+    assert cell["cell_type"] in ("markdown", "code"), cell["cell_type"]
+    if cell["cell_type"] != "code":
+        continue
+    assert not cell.get("outputs"), "outputs are stripped"
+    code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith(("!", "%")))
+    ast.parse(code)
+    cmds.update(re.findall(r'\bnb\(\s*"([a-z]+)"', src))
+    cmds.update(re.findall(r'\bargs = \["([a-z]+)"', src))
+unknown = cmds - known
+assert not unknown, f"unknown notebook.sh commands: {unknown}"
+assert {"up", "save", "app"} <= cmds, cmds
+PY
+
+# End-to-end against a fake bench: start/stop in the background, tunnel, app, save. The stub bench
+# serves HTTP for `bench start`; cloudflared is a stub too. Normal user only (the scripts refuse root).
+t "notebook.sh on a fake bench"
+if [[ "$(id -u)" -eq 0 ]]; then
+	echo "SKIP [$CURRENT] run as a normal user to test this (the scripts refuse root)" >&2
+else
+	mkdir -p "$TMP/nbbin"
+	cat >"$TMP/nbbin/bench" <<'STUB'
+#!/usr/bin/env bash
+echo "bench $*" >>"$STUB_LOG"
+case "$1" in
+	start)
+		# Serve something on the web port, like `bench serve` would.
+		port=$(python3 -c 'import json; print(json.load(open("sites/common_site_config.json"))["webserver_port"])')
+		exec python3 -m http.server --bind 127.0.0.1 "$port" ;;
+	setup) [[ "$2" == procfile ]] && printf 'web: bench serve --port 8000\nwatch: bench watch\n' >Procfile; exit 0 ;;
+esac
+exec "$STUB_INNER" "$@"
+STUB
+	printf '#!/usr/bin/env bash\necho "INF |  https://stub-tunnel-1.trycloudflare.com  |"\nexec sleep 300\n' >"$TMP/nbbin/cloudflared"
+	printf '#!/bin/sh\nexit 0\n' >"$TMP/nbbin/mariadb-admin"
+	chmod +x "$TMP/nbbin"/*
+	NBB="$TMP/nbhome/frappe-bench"
+	mkbench "$NBB" dev.localhost
+	NBPORT=$((20000 + RANDOM % 20000))
+	echo "{\"webserver_port\": $NBPORT}" >"$NBB/sites/common_site_config.json"
+	printf 'redis_cache: redis-server config/redis_cache.conf\nweb: bench serve --port %s\nwatch: bench watch\n' "$NBPORT" >"$NBB/Procfile"
+	nbs() { PATH="$TMP/nbbin:$TMP/bin:$PATH" STUB_LOG="$TMP/nb-bench.log" STUB_INNER="$TMP/bench-sites-stub" FSS_GUARD=0 \
+		FSS_NB_HOME="$TMP/nbhome" FSS_NB_PLATFORM=generic FSS_NB_STORE="$TMP/nb-snaps" FSS_NB_DB_SNAPSHOT=0 \
+		FSS_NB_START_TIMEOUT=20 bash "$ROOT/notebook.sh" "$@" </dev/null 2>&1; }
+	mkdir -p "$TMP/nb-snaps"
+	: >"$TMP/nb-bench.log"
+
+	out=$(nbs start --no-watch); rc=$?
+	eq 0 "$rc" "start: exit status ($out)"
+	[[ "$out" == *"answers at http://127.0.0.1:$NBPORT"* ]] && ok || bad "start waits for the site: $out"
+	grep -q "^bench start --procfile $NBB/.notebook/Procfile" "$TMP/nb-bench.log" && ok || bad "bench start with the notebook Procfile: $(cat "$TMP/nb-bench.log")"
+	eq "web: bench --site dev.localhost serve --port $NBPORT" "$(cat "$NBB/.notebook/Procfile")" "Procfile: no Redis, no watch, site pinned"
+	out=$(nbs start); [[ "$out" == *"already running"* ]] && ok || bad "second start: $out"
+
+	out=$(nbs tunnel); rc=$?
+	eq 0 "$rc" "tunnel: exit status ($out)"
+	[[ "$out" == *"https://stub-tunnel-1.trycloudflare.com"* ]] && ok || bad "tunnel prints the address: $out"
+	grep -qx 'bench --site dev.localhost set-config host_name https://stub-tunnel-1.trycloudflare.com' "$TMP/nb-bench.log" && ok || bad "host_name set to the tunnel"
+	out=$(nbs status)
+	[[ "$out" == *"Running"*"yes"* && "$out" == *"stub-tunnel-1"* ]] && ok || bad "status: $out"
+
+	: >"$TMP/nb-bench.log"
+	out=$(nbs app --app-url "$APPREPO" --app-branch main); rc=$?
+	eq 0 "$rc" "app: exit status ($out)"
+	grep -qx "bench get-app --branch main $APPREPO" "$TMP/nb-bench.log" && ok || bad "app: get-app through manage-sites.sh: $(cat "$TMP/nb-bench.log")"
+	grep -qx 'bench --site dev.localhost install-app my_app' "$TMP/nb-bench.log" && ok || bad "app: installed on the site"
+	eq 1 "$(grep -c '^bench start' "$TMP/nb-bench.log")" "app: the running bench was restarted"
+
+	# A token (in the URL or GIT_TOKEN) goes to git's credential store and never into a log.
+	out=$(GIT_TOKEN=nb-secret-tok nbs app --app-url https://127.0.0.1:9/owner/private_app); rc=$?
+	[[ $rc -ne 0 ]] && ok || bad "unreachable private repo fails"
+	grep -qx 'https://git:nb-secret-tok@127.0.0.1' "$TMP/nbhome/.git-credentials" && ok || bad "token stored: $(cat "$TMP/nbhome/.git-credentials" 2>&1)"
+	grep -rq nb-secret-tok "$FSS_LOG_DIR" "$TMP/nbhome/frappe-setup-logs" 2>/dev/null && bad "token leaked into a log" || ok
+	[[ "$out" == *nb-secret-tok* ]] && bad "token printed" || ok
+	out=$(nbs app --app-url https://x-access-token:url-tok-2@127.0.0.1:9/owner/other_app); rc=$?
+	grep -q 'url-tok-2@127.0.0.1' "$TMP/nbhome/.git-credentials" && ok || bad "token from the URL stored"
+	[[ "$out" == *url-tok-2* ]] && bad "URL token printed: $out" || ok
+	grep -rq url-tok-2 "$FSS_LOG_DIR" 2>/dev/null && bad "URL token in the log" || ok
+
+	out=$(nbs save --keep 1); rc=$?
+	eq 0 "$rc" "save: exit status ($out)"
+	snap=$(find "$TMP/nb-snaps" -name 'frappe-frappe-bench-*.tar.gz' | head -1)
+	[[ -n "$snap" ]] && ok || bad "save wrote a snapshot: $out"
+	grep -qx 'bench --site all backup' "$TMP/nb-bench.log" && ok || bad "save: SQL dumps first"
+	listing=$(tar -tzf "$snap")
+	grep -qx 'frappe-notebook.manifest' <<<"$listing" && ok || bad "snapshot has a manifest"
+	grep -q 'frappe-bench/apps/my_app/' <<<"$listing" && ok || bad "snapshot has the custom app"
+	grep -q '\.git-credentials\|frappe-bench/\.notebook' <<<"$listing" && bad "snapshot leaves out tokens and run files" || ok
+	eq "db=none" "$(tar -xzf "$snap" -O frappe-notebook.manifest | grep '^db=')" "manifest says no database"
+	sleep 1
+	nbs save --keep 1 --no-sql >/dev/null
+	eq 1 "$(find "$TMP/nb-snaps" -name 'frappe-frappe-bench-*.tar.gz' | grep -c .)" "--keep 1 prunes the older snapshot"
+	[[ -f "$snap" ]] && bad "the older snapshot is gone" || ok
+	snap=$(find "$TMP/nb-snaps" -name 'frappe-frappe-bench-*.tar.gz' | head -1)
+
+	out=$(nbs restore --from "$snap"); rc=$?
+	[[ $rc -ne 0 && "$out" == *"--force"* ]] && ok || bad "restore over an existing bench needs --force: $out"
+
+	out=$(nbs stop); rc=$?
+	eq 0 "$rc" "stop: exit status"
+	[[ -e "$NBB/.notebook/bench.pid" ]] && bad "bench pid file left" || ok
+	nb_http_ok "http://127.0.0.1:$NBPORT/" && bad "the web server still answers" || ok
+	nbs tunnel --stop >/dev/null
+	[[ -e "$NBB/.notebook/tunnel.pid" ]] && bad "tunnel pid file left" || ok
+	rm -rf "$NBB"
 fi
 
 # --------------------------------------------------------------------------
