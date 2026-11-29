@@ -1300,6 +1300,12 @@ t "notebook: generated install passwords"
 (
 	NB_HOME="$TMP/pwhome" NB_USER=$(id -un) NB_SITE=dev.localhost BENCH_NAME=frappe-bench
 	unset DB_ROOT_PASSWORD ADMIN_PASSWORD
+	# notebook.sh runs with errexit and pipefail; so must this (no password file yet).
+	# (A separate shell: errexit does not apply inside a "cmd && ok || bad" list.)
+	NB_HOME=$NB_HOME NB_USER=$NB_USER NB_SITE=$NB_SITE BENCH_NAME=$BENCH_NAME bash -c 'set -eo pipefail
+		. "$1/lib/common.sh"; . "$1/lib/notebook.sh"; ensure_install_passwords; echo ok' _ "$ROOT" 2>/dev/null | grep -qx ok \
+		&& ok || bad "fails under set -e with no password file"
+	rm -rf "$NB_HOME"
 	ensure_install_passwords 2>/dev/null
 	pwf=$(nb_password_file)
 	[[ ${#DB_ROOT_PASSWORD} -ge 16 && ${#ADMIN_PASSWORD} -ge 16 ]] && ok || bad "generated and exported"

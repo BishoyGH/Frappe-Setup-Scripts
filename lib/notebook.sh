@@ -283,7 +283,8 @@ ensure_install_passwords() {
 	file=$(nb_password_file)
 	for key in DB_ROOT_PASSWORD ADMIN_PASSWORD; do
 		[[ -n "${!key:-}" ]] && continue
-		saved=$(sed -n "s/^$key=//p" "$file" 2>/dev/null | tail -1)
+		saved=''
+		[[ -r "$file" ]] && saved=$(sed -n "s/^$key=//p" "$file" | tail -1)
 		if [[ -n "$saved" ]]; then printf -v "$key" '%s' "$saved"
 		else printf -v "$key" '%s' "$(gen_password 20)"; new=1
 		fi
