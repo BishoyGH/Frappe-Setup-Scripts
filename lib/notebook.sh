@@ -171,7 +171,9 @@ nb_pid_alive() {
 	local pid
 	[[ -s "$1" ]] || return 1
 	pid=$(tr -dc '0-9' <"$1")
-	[[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+	[[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+	# An exited process that nobody reaped (a zombie) still answers kill -0.
+	[[ "$(ps -o stat= -p "$pid" 2>/dev/null)" != Z* ]]
 }
 
 # nb_stop_pidfile <pidfile> [what]: stop a process group started by notebook.sh.

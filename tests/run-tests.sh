@@ -1365,6 +1365,11 @@ else
 	cat >"$TMP/nbbin/bench" <<'STUB'
 #!/usr/bin/env bash
 echo "bench $*" >>"$STUB_LOG"
+# Like the development server exiting while an app is installed.
+if [[ -n "${NB_KILL_ON_INSTALL:-}" && -f "$NB_KILL_ON_INSTALL" && "$1" != start ]]; then
+	pid=$(cat "$NB_KILL_ON_INSTALL")
+	{ kill -TERM -- "-$pid" || kill -TERM "$pid"; } 2>/dev/null && sleep 1
+fi
 case "$1" in
 	start)
 		# Serve something on the web port, like `bench serve` would.
@@ -1408,6 +1413,12 @@ STUB
 	grep -qx "bench get-app --branch main $APPREPO" "$TMP/nb-bench.log" && ok || bad "app: get-app through manage-sites.sh: $(cat "$TMP/nb-bench.log")"
 	grep -qx 'bench --site dev.localhost install-app my_app' "$TMP/nb-bench.log" && ok || bad "app: installed on the site"
 	eq 1 "$(grep -c '^bench start' "$TMP/nb-bench.log")" "app: the running bench was restarted"
+	: >"$TMP/nb-bench.log"
+	out=$(NB_KILL_ON_INSTALL="$NBB/.notebook/bench.pid" nbs app --app-url "$APPREPO" --app-branch main); rc=$?
+	eq 0 "$rc" "app, server died meanwhile: exit status ($out)"
+	[[ "$out" == *"stopped while the app was installed"* ]] && ok || bad "app: says the bench had stopped: $out"
+	eq 1 "$(grep -c '^bench start' "$TMP/nb-bench.log")" "app: a bench that died during the install is started again"
+	out=$(nbs status); [[ "$out" == *"Running"*"yes"* ]] && ok || bad "app: running again afterwards: $out"
 
 	# A token (in the URL or GIT_TOKEN) goes to git's credential store and never into a log.
 	out=$(GIT_TOKEN=nb-secret-tok nbs app --app-url https://127.0.0.1:9/owner/private_app); rc=$?
