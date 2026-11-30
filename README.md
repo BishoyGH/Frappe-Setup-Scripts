@@ -620,7 +620,7 @@ v15. In production nginx must serve the new bench (checked with a file only that
 removing its bench with `remove-bench.sh` and checking that its database, services, cron lines and
 files are gone.
 
-The notebook job (`tests/container-notebook.sh`, Ubuntu 22.04 like Colab and Kaggle, as root without
+The notebook jobs (`tests/container-notebook.sh`, Ubuntu 24.04 like Colab and 22.04 like Kaggle, as root without
 systemd) runs `notebook.sh up`, checks the site (also with a foreign host name, as through a tunnel), adds a
 custom app from a local git repository and calls its whitelisted method, writes a value to the database and
 saves a snapshot. A second, brand-new container must then restore that snapshot with `notebook.sh up`

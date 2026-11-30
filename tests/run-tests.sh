@@ -1296,6 +1296,31 @@ NB_USER=frappe NB_BENCH=/home/frappe/b NB_SITE=s.localhost NB_STORE=/x NB_WATCH=
 eq 600 "$(stat -c %a "$TMP/nb.conf")" "settings file is private"
 eq "frappe|/home/frappe/b|other.localhost|0" "$(NB_USER='' NB_BENCH='' NB_SITE=other.localhost NB_STORE='' NB_WATCH=''; nb_load_conf "$TMP/nb.conf"; echo "$NB_USER|$NB_BENCH|$NB_SITE|$NB_WATCH|$NB_STORE" | sed 's/|[^|]*$//')" "loaded, the environment wins"
 
+t "notebook: generated install passwords"
+(
+	NB_HOME="$TMP/pwhome" NB_USER=$(id -un) NB_SITE=dev.localhost BENCH_NAME=frappe-bench
+	unset DB_ROOT_PASSWORD ADMIN_PASSWORD
+	# notebook.sh runs with errexit and pipefail; so must this (no password file yet).
+	# (A separate shell: errexit does not apply inside a "cmd && ok || bad" list.)
+	NB_HOME=$NB_HOME NB_USER=$NB_USER NB_SITE=$NB_SITE BENCH_NAME=$BENCH_NAME bash -c 'set -eo pipefail
+		. "$1/lib/common.sh"; . "$1/lib/notebook.sh"; ensure_install_passwords; echo ok' _ "$ROOT" 2>/dev/null | grep -qx ok \
+		&& ok || bad "fails under set -e with no password file"
+	rm -rf "$NB_HOME"
+	ensure_install_passwords 2>/dev/null
+	pwf=$(nb_password_file)
+	[[ ${#DB_ROOT_PASSWORD} -ge 16 && ${#ADMIN_PASSWORD} -ge 16 ]] && ok || bad "generated and exported"
+	eq "$DB_ROOT_PASSWORD" "$(sed -n 's/^DB_ROOT_PASSWORD=//p' "$pwf")" "saved"
+	eq 600 "$(stat -c %a "$pwf")" "password file is private"
+	first=$ADMIN_PASSWORD
+	unset DB_ROOT_PASSWORD ADMIN_PASSWORD
+	ensure_install_passwords 2>/dev/null
+	eq "$first" "$ADMIN_PASSWORD" "a re-run reuses the saved password"
+	ADMIN_PASSWORD=from-secret DB_ROOT_PASSWORD=db-secret ensure_install_passwords 2>/dev/null
+	eq "$first" "$(sed -n 's/^ADMIN_PASSWORD=//p' "$pwf")" "secrets win and the file is left alone"
+	echo "PASS=$PASS FAIL=$FAIL" >"$TMP/pw-counts"
+)
+eval "$(cat "$TMP/pw-counts")"
+
 t "notebook.sh argument handling"
 fails bash "$ROOT/notebook.sh" bogus
 fails bash "$ROOT/notebook.sh" app
@@ -1340,6 +1365,11 @@ else
 	cat >"$TMP/nbbin/bench" <<'STUB'
 #!/usr/bin/env bash
 echo "bench $*" >>"$STUB_LOG"
+# Like the development server exiting while an app is installed.
+if [[ -n "${NB_KILL_ON_INSTALL:-}" && -f "$NB_KILL_ON_INSTALL" && "$1" != start ]]; then
+	pid=$(cat "$NB_KILL_ON_INSTALL")
+	{ kill -TERM -- "-$pid" || kill -TERM "$pid"; } 2>/dev/null && sleep 1
+fi
 case "$1" in
 	start)
 		# Serve something on the web port, like `bench serve` would.
@@ -1383,6 +1413,12 @@ STUB
 	grep -qx "bench get-app --branch main $APPREPO" "$TMP/nb-bench.log" && ok || bad "app: get-app through manage-sites.sh: $(cat "$TMP/nb-bench.log")"
 	grep -qx 'bench --site dev.localhost install-app my_app' "$TMP/nb-bench.log" && ok || bad "app: installed on the site"
 	eq 1 "$(grep -c '^bench start' "$TMP/nb-bench.log")" "app: the running bench was restarted"
+	: >"$TMP/nb-bench.log"
+	out=$(NB_KILL_ON_INSTALL="$NBB/.notebook/bench.pid" nbs app --app-url "$APPREPO" --app-branch main); rc=$?
+	eq 0 "$rc" "app, server died meanwhile: exit status ($out)"
+	[[ "$out" == *"stopped while the app was installed"* ]] && ok || bad "app: says the bench had stopped: $out"
+	eq 1 "$(grep -c '^bench start' "$TMP/nb-bench.log")" "app: a bench that died during the install is started again"
+	out=$(nbs status); [[ "$out" == *"Running"*"yes"* ]] && ok || bad "app: running again afterwards: $out"
 
 	# A token (in the URL or GIT_TOKEN) goes to git's credential store and never into a log.
 	out=$(GIT_TOKEN=nb-secret-tok nbs app --app-url https://127.0.0.1:9/owner/private_app); rc=$?

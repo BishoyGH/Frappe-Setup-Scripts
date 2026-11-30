@@ -283,7 +283,7 @@ install_notebook_extras() {
 	apt_install mariadb-backup pigz || warn "Could not install mariadb-backup/pigz; snapshots stop MariaDB briefly instead."
 }
 
-redis_confs() { find "$NB_BENCH/config" -maxdepth 1 -name 'redis_*.conf' 2>/dev/null | sort; }
+redis_confs() { find "$NB_BENCH/config" -maxdepth 1 -name 'redis_*.conf' 2>/dev/null | sort || true; }
 
 redis_start() {
 	local conf port
@@ -386,6 +386,7 @@ cmd_install() {
 	is_root && ensure_user
 	local -a urls=()
 	((${#APP_URLS[@]})) && mapfile -t urls < <(setup_git_token "${APP_URLS[@]}")
+	ensure_install_passwords
 	local conf branches=''
 	conf=$(mktemp "${TMPDIR:-/tmp}/fss-notebook-XXXXXX.conf")
 	on_exit "rm -f '$conf'"
@@ -409,6 +410,10 @@ cmd_app() {
 	local scripts u
 	scripts=$(user_scripts_dir)
 	db_start || true
+	# Remember this now: the development server can exit while the app is installed (its reloader
+	# sees new files, and honcho then stops every process), and it still has to come back.
+	local was_running=0
+	bench_running && was_running=1
 	[[ -n "$APP_BRANCH_ARG" ]] && args+=(--branch "$APP_BRANCH_ARG")
 	if [[ -n "$APP_ARG" ]]; then
 		as_bench_user bash "$scripts/manage-sites.sh" "${args[@]}" --app "$APP_ARG" </dev/null || die "Installing $APP_ARG failed."
@@ -416,10 +421,14 @@ cmd_app() {
 	for u in "${urls[@]}"; do
 		as_bench_user bash "$scripts/manage-sites.sh" "${args[@]}" --app-url "$u" </dev/null || die "Installing the app from $u failed."
 	done
+	((was_running)) || return 0
 	if bench_running; then
 		info "Restarting the bench so it loads the new app."
-		cmd_stop; cmd_start
+	else
+		warn "bench start stopped while the app was installed; starting it again. Last lines of its log:"
+		tail -n 15 "$RUN_DIR/bench.log" >&2 || true
 	fi
+	cmd_stop; cmd_start
 }
 
 # --------------------------------------------------------------------------
@@ -623,11 +632,14 @@ cmd_logs() {
 }
 
 cmd_credentials() {
-	local f="$NB_HOME/.frappe-credentials/$BENCH_NAME.txt"
-	if [[ -r "$f" ]]; then
-		echo "Do not share or save a notebook with this output." >&2
+	local f found=0
+	for f in "$(nb_password_file)" "$NB_HOME/.frappe-credentials/$BENCH_NAME.txt"; do
+		[[ -r "$f" ]] || continue
+		((found)) || echo "Do not share or save a notebook with this output." >&2
+		found=1
 		cat "$f"
-	else
+	done
+	if ((!found)); then
 		echo "No generated passwords for $BENCH_NAME (you set them yourself, e.g. ADMIN_PASSWORD from the notebook's secrets)."
 	fi
 }
