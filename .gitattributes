@@ -1,2 +1,6 @@
 * text=auto eol=lf
 *.sh text eol=lf
+# Windows batch and PowerShell files must keep CRLF line endings: cmd.exe misreads LF files.
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+windows/config/settings.env text eol=crlf

@@ -1,0 +1,12 @@
+
+# Windows portable environment: the exported image, logs, backups and your own app code stay out of git.
+windows/distro/
+windows/logs/
+windows/backups/
+windows/custom-apps/*
+!windows/custom-apps/README.md
+
+# Documentation site
+site/node_modules/
+site/dist/
+site/.astro/
