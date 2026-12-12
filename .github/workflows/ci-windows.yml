@@ -1,0 +1,37 @@
+name: CI (Windows)
+
+# Checks the Windows portable environment: files, line endings, settings keys and the shell glue.
+# The build itself (WSL 2, Ubuntu 26.04 image, a full Frappe install) is NOT run here: it needs
+# Administrator rights, nested virtualisation and a long download, so it is tested by hand.
+
+on:
+  push:
+    branches: [main]
+    paths: ["windows/**", "site/**", ".github/workflows/ci-windows.yml", ".gitattributes"]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: ["windows/**", ".github/workflows/ci-windows.yml", ".gitattributes"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tests:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: windows files and settings
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: pip install --quiet shellcheck-py
+      - name: Windows portable environment tests
+        run: bash windows/tests/test-windows.sh
