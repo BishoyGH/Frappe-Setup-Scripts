@@ -1,34 +1,67 @@
 ---
-title: "Custom apps"
-description: "Create, install and edit your own Frappe app on a development bench, or link a git clone into a Windows bench."
+title: "Apps in the Windows environment"
+description: "Add, remove, sync and work on your own Frappe apps from the Windows menu, without editing files or running bench by hand."
 ---
 
-## On a development bench (Linux)
+Every Frappe version in the Windows environment has an app list: `windows\apps\v16.txt` for v16,
+`windows\apps\v15.txt` for v15. The menu (`3-start.bat`, option 6 Apps) edits those lists for you and keeps the
+benches in step with them. You do not need to open the files or run `bench` commands.
 
-Create a new app with a skeleton, on a development bench only:
+## What the lists contain
 
-```bash
-./manage-sites.sh new-app --help
+One app per line. Each line is anything `bench get-app` accepts:
+
+```
+https://github.com/owner/my_app.git            the default branch of a git repository
+https://github.com/owner/my_app.git@main       the same, on a branch or tag
+my_app                                         an app name bench can find
+# lines starting with # are comments
 ```
 
-Or start from git: `./notebook.sh app` (notebooks) or `./manage-sites.sh` → **get app** with the git URL.
-For a private repository use a token in the environment (`GIT_TOKEN`), never in a file in the repo.
+The app's folder in the bench is named after the repository (`my_app.git` becomes `my_app`).
+The built-in Frappe apps (erpnext, hrms, crm) are not in these lists; they are installed at build time from
+`APPS_V16` and `APPS_V15` in `settings.env`.
 
-Edit the app inside the bench (`~/frappe-bench/apps/<app>`), then:
+## The everyday flow
 
-```bash
-cd ~/frappe-bench
-bench --site <site> migrate
-bench start            # in development; restart after changing hooks
-```
+| Task | Menu path |
+| --- | --- |
+| See the apps of a version, and whether each is installed and clean in git | 6 Apps, 1 |
+| Add your app | 6 Apps, 2: enter the git URL and an optional branch. The menu writes the line, then syncs |
+| Take an app off the list | 6 Apps, 3: pick its number and type `REMOVE`. The app stays installed, so no data is lost |
+| Get, switch and install everything on the list | 6 Apps, 4: fetch missing apps, switch branches, install on the site, migrate |
+| Check or change one app | 6 Apps, 5: git status, pull (fast-forward only), commit all changes with a message, push, or open it in VS Code |
+| Open a whole bench in VS Code | 6 Apps, 6 |
 
-Commit and push from the app's own git repository, not from this scripts repository.
+A sync skips everything that is already in place, so running it again is safe. When an app is already cloned
+and its line names another branch, the menu switches it to that branch, but only when it has no uncommitted changes.
 
-## In the Windows portable environment
+## Private repositories
 
-Each custom app is a git clone in `windows\custom-apps\<app>\`. The distro clones its `origin` remote into
-`~/custom-apps/<app>` (on the Linux disk, where bench runs fast) and links it into the bench. Edit the copy in
-the distro with VS Code's **Remote - WSL** extension, or in Explorer under
-`\\wsl.localhost\<DISTRO_NAME>\home\<LINUX_USER>\custom-apps\<app>`. Push from there, then run
-`3-start.bat` → **Relink custom apps** to pull the latest commits in. See
-[`windows/custom-apps/README.md`](https://github.com/BishoyGH/Frappe-Setup-Scripts/blob/main/windows/custom-apps/README.md).
+When you sync, pull or push, the menu asks for a GitHub token with hidden input. Press Enter to skip it for
+public repositories. The token is passed to git for that one command. It is never written to the list files,
+to the logs or to disk.
+
+## Git work from the menu
+
+- **Commit** asks for a message and commits every change in the app. Set your name and email once with
+  option 7 of the main menu first.
+- **Push** pushes the current branch to its remote (`origin`), setting the upstream the first time.
+- **Pull** is fast-forward only. If it refuses, the app has diverged; open the app in VS Code and resolve it.
+
+Before a backup and before the build exports the distro, the menu lists every app with changes that git does
+not have yet, or commits that are not pushed. Those changes are inside the distro, so an export keeps them, but
+they are not safe until they are pushed.
+
+## Where the code lives
+
+The app clones live in the Linux file system of the distro (inside each bench's `apps` folder), never on `C:`.
+Bench is slow and breaks file permissions on a Windows drive, which is why the menu clones there.
+
+To edit an app, either:
+
+- open it from the menu (6 Apps, 5, option 5), which starts VS Code with Remote - WSL; or
+- open `\\wsl.localhost\Frappe-Dev\home\frappe\frappe-bench\apps\<app>` in Explorer (replace the names with
+  your `DISTRO_NAME`, `LINUX_USER` and `BENCH_NAME_<VERSION>`).
+
+Edits in VS Code are the same files the bench uses. Commit and push them from the menu, or from VS Code.

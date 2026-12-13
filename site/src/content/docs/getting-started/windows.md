@@ -1,10 +1,11 @@
 ---
 title: "Getting started on Windows"
-description: "Build a portable Frappe environment in WSL 2, copy it to another PC, restore it and start it."
+description: "Build a portable Frappe environment in WSL 2 with one bench per version, copy it to another PC, restore it and run it."
 ---
 
-The Windows folder builds a Frappe bench inside a WSL 2 distro (Ubuntu 26.04), exports the distro's virtual
-disk, and restores it on other PCs. Three batch files do the work. Settings are in `windows\config\settings.env`.
+The Windows folder builds Frappe benches inside a WSL 2 distro (Ubuntu 26.04), exports the distro's virtual
+disk, and restores it on other PCs. The day-to-day work (starting benches, adding apps, git, backups) is done
+from one menu, `3-start.bat`. Settings are in `windows\config\settings.env`; app lists are in `windows\apps\`.
 
 :::caution
 The batch files were written without a Windows machine at hand: they have been checked by reading and by
@@ -16,21 +17,25 @@ the file tests, not by running them end to end. Run the build once on a test PC 
 - Windows 11 (or a recent Windows 10) with virtualisation enabled in the firmware.
 - WSL 2. If it is missing, `1-build.bat` stops and tells you to run `wsl --install` in an Administrator
   PowerShell and reboot. The scripts never install WSL themselves.
-- Free disk: about 30 GB on the build machine, and room for `ext4.vhdx` (several GB) on each restore machine.
-- Administrator rights for every script.
+- [VS Code](https://code.visualstudio.com/) with the Remote - WSL extension, if you want to edit apps in it.
+  The menu opens VS Code for you; it needs the `code` command on PATH.
+- Free disk: about 30 GB on the build machine per Frappe version, and room for `ext4.vhdx` (several GB) on
+  each restore machine.
+- Administrator rights for the build and the restore.
 
 ## Build (once, on the reference PC)
 
-Double-click or run `windows\1-build.bat` as Administrator. It:
+Run `windows\1-build.bat` as Administrator. It:
 
 1. checks Administrator rights and WSL 2;
 2. creates the distro named `DISTRO_NAME` from Ubuntu 26.04. If a distro with that name exists, it asks
    whether to rebuild it (you must type the name) or stop;
-3. enables systemd and runs `install.sh` unattended for Frappe `FRAPPE_BRANCH` with the `APPS` from settings,
-   in development mode;
-4. links the custom apps (see [Custom apps](../../guides/custom-apps/));
-5. cleans download caches, stops the services and shuts the distro down;
-6. copies the distro's `ext4.vhdx` to `windows\distro\ext4.vhdx` and writes its SHA256 checksum next to it.
+3. enables systemd, then builds one bench per version in `VERSIONS` (v15 and v16 by default). Each build runs
+   `install.sh` unattended in development mode with that version's branch and built-in apps from settings;
+4. syncs each version's app list (see [Apps](../../guides/custom-apps/));
+5. warns about any app with changes that git does not have yet;
+6. cleans download caches, stops the services and shuts the distro down;
+7. copies the distro's `ext4.vhdx` to `windows\distro\ext4.vhdx` and writes its SHA256 checksum next to it.
 
 The generated passwords are printed once on the console during step 3. They are not written to the logs.
 Every step writes a timestamped log file to `windows\logs\`.
@@ -48,23 +53,26 @@ PC. Then run `windows\2-restore.bat` as Administrator. It:
    two services without a password, then restarts the distro;
 5. asks for new passwords (MariaDB root, site Administrator, Linux user) through a hidden prompt, if
    `settings.env` leaves them empty, and changes them;
-6. links the custom apps, installs them and runs `migrate`.
+6. syncs every app list: it fetches the apps that are missing, installs them on their sites and runs `migrate`.
+   A GitHub token for private repositories is asked for once, hidden, and never stored.
 
-## Start, stop and use (any time)
+## Daily use: `3-start.bat`
 
-Run `windows\3-start.bat`. It shows a menu:
+Run `windows\3-start.bat`. It shows a menu. Everything you need is in it; you never run `bench` by hand.
 
 | Option | What it does |
 | --- | --- |
-| 1 Start | starts MariaDB and Redis, starts bench in its own window, prints the address |
-| 2 Stop | stops bench, then the services, then shuts the distro down |
-| 3 Status | distro, services and bench |
-| 4 Shell | opens a shell in the bench folder |
-| 5 Backup | backs up the site into `windows\backups\<timestamp>\` |
-| 6 Relink custom apps | clones or updates the custom apps and links them into the bench |
-| 7 Exit | |
+| 1 Start a bench | starts MariaDB and Redis, then the bench in its own window, and prints its address |
+| 2 Stop a bench | stops that bench; when no bench is left running, stops the services and shuts the distro down |
+| 3 Status | distro, services, and every version's bench |
+| 4 Shell in a bench | a shell in the bench folder |
+| 5 Backup a site | backs up the site (database and files) into `windows\backups\<version>-<timestamp>\` |
+| 6 Apps | list, add, remove, sync, git work and VS Code for the apps (see [Apps](../../guides/custom-apps/)) |
+| 7 Git identity | the name and email used for commits made from the menu |
+| 8 Exit | |
 
 Every option first checks that the distro exists, and tells you to run `2-restore.bat` if it does not.
-The site opens at `http://<SITE_NAME>:8000`.
+Each bench serves its own address; the menu prints it when you start the bench, for example
+`http://erp.localhost:8000` for v16 and the port of the v15 bench for v15.
 
 Full option list and details: [Windows .bat files](../../reference/windows-bat/).

@@ -1,7 +1,8 @@
 @echo off
 rem 2-restore.bat - brings the environment built by 1-build.bat back on this machine.
-rem The virtual disk is registered in place (no copy). The passwords are rotated.
-rem Run as Administrator. Settings come from config\settings.env. Logs go to logs\.
+rem The virtual disk is registered in place (no copy). The passwords are rotated. Then the app list of
+rem every version (windows\apps\<version>.txt) is synced into the benches. Run as Administrator.
+rem Settings come from config\settings.env. Logs go to logs\.
 setlocal EnableExtensions EnableDelayedExpansion
 set "ROOT=%~dp0"
 set "WIN_ROOT=%ROOT:~0,-1%"
@@ -9,6 +10,7 @@ set "STEP=start"
 set "EXITCODE=0"
 set "VHDX=%ROOT%distro\ext4.vhdx"
 set "SUMFILE=%ROOT%distro\ext4.vhdx.sha256"
+set "SETTINGS_FILE=%ROOT%config\settings.env"
 
 call "%ROOT%lib\common.bat" :load_settings || goto :fail
 call "%ROOT%lib\common.bat" :init_stamp || goto :fail
@@ -85,11 +87,15 @@ if errorlevel 1 (
     goto :fail
 )
 
-call :step link-and-migrate
-call :L INFO Linking the custom apps and running migrate
-wsl.exe -d "%DISTRO_NAME%" -u root -- bash "%INSIDE%" link-apps "%WIN_ROOT%" || goto :fail
-wsl.exe -d "%DISTRO_NAME%" -u root -- bash "%INSIDE%" migrate "%WIN_ROOT%" >>"%LOG_FILE%" 2>&1 || goto :fail
-call :L INFO Restore finished. Start the bench with 3-start.bat.
+call :step sync-apps
+call :L INFO Syncing the app list of every version: missing apps are fetched, installed and migrated
+rem The GitHub token for private repositories is asked once here, hidden, and is never logged.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%lib\prompt-secret.ps1" -SettingsFile "%SETTINGS_FILE%" -Keys GITHUB_TOKEN -Optional | wsl.exe -d "%DISTRO_NAME%" -u root -- bash "%INSIDE%" sync-all "%WIN_ROOT%" >>"%LOG_FILE%" 2>&1
+if errorlevel 1 (
+    call :L ERROR Syncing the apps failed. Details are in the log, without any secret.
+    goto :fail
+)
+call :L INFO Restore finished. Start a bench with 3-start.bat.
 goto :end
 
 :fail
