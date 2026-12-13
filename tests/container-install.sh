@@ -29,7 +29,8 @@ if [[ -n "${CI_CACHE:-}" && -d "$CI_CACHE" ]]; then
 	chmod -R a+rwX "$CI_CACHE"
 	# git refuses a repository owned by another user id ("dubious ownership"), and uv keeps git
 	# databases in this cache. The cache is a CI-only mount, so trust every path in this container.
-	git config --system --add safe.directory '*'
+	# Written to /etc/gitconfig directly: git is not installed yet in a minimal image.
+	grep -qs 'directory = \*' /etc/gitconfig || printf '[safe]\n\tdirectory = *\n' >>/etc/gitconfig
 	if command -v apt-get >/dev/null; then
 		mkdir -p "$CI_CACHE/apt/partial"
 		rm -f /etc/apt/apt.conf.d/docker-clean   # the image deletes downloaded .debs after every install
