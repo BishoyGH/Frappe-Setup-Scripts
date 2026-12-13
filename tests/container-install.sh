@@ -27,6 +27,9 @@ if [[ -n "${CI_CACHE:-}" && -d "$CI_CACHE" ]]; then
 	mkdir -p "$CI_CACHE/home"
 	# The cache was restored by another user id on the host; let root and the bench user write to it.
 	chmod -R a+rwX "$CI_CACHE"
+	# git refuses a repository owned by another user id ("dubious ownership"), and uv keeps git
+	# databases in this cache. The cache is a CI-only mount, so trust every path in this container.
+	git config --system --add safe.directory '*'
 	if command -v apt-get >/dev/null; then
 		mkdir -p "$CI_CACHE/apt/partial"
 		rm -f /etc/apt/apt.conf.d/docker-clean   # the image deletes downloaded .debs after every install
