@@ -1,18 +1,40 @@
-# Asks for the passwords that settings.env leaves empty, with hidden input, and writes KEY=value lines
-# to stdout. 2-restore.bat pipes that output straight into the distro, so the secrets never reach a
-# command line, a log file or the screen.
+# Asks for secrets with hidden input and writes KEY=value lines to stdout. The .bat files pipe that
+# output straight into the distro, so the secrets never reach a command line, a log file or the screen.
 #
-# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File prompt-secret.ps1 -SettingsFile <path>
+# Usage:
+#   prompt-secret.ps1 -SettingsFile <path>                       passwords that settings.env leaves empty (2-restore.bat)
+#   prompt-secret.ps1 -SettingsFile <path> -Keys GITHUB_TOKEN -Optional
+#                                                                 one optional secret; Enter skips it (menu, sync)
+#
+# -Optional: each key is asked once, may be left empty, and is always written (as KEY= when empty).
 param(
-    [Parameter(Mandatory = $true)][string]$SettingsFile
+    [Parameter(Mandatory = $true)][string]$SettingsFile,
+    [string[]]$Keys = @('DB_ROOT_PASSWORD', 'ADMIN_PASSWORD', 'LINUX_USER_PASSWORD'),
+    [switch]$Optional
 )
 
 $ErrorActionPreference = 'Stop'
-$keys = @('DB_ROOT_PASSWORD', 'ADMIN_PASSWORD', 'LINUX_USER_PASSWORD')
 $labels = @{
-    'DB_ROOT_PASSWORD'     = 'MariaDB root password'
-    'ADMIN_PASSWORD'       = 'Administrator password of the site'
-    'LINUX_USER_PASSWORD'  = 'Linux user password'
+    'DB_ROOT_PASSWORD'    = 'MariaDB root password'
+    'ADMIN_PASSWORD'      = 'Administrator password of the sites'
+    'LINUX_USER_PASSWORD' = 'Linux user password'
+    'GITHUB_TOKEN'        = 'GitHub token for private repositories (Enter to skip)'
+}
+
+function Read-Secret([string]$prompt) {
+    $secure = Read-Host -AsSecureString -Prompt $prompt
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
+
+if ($Optional) {
+    foreach ($key in $Keys) {
+        $value = Read-Secret ($labels[$key] + ' (hidden)')
+        [Console]::Out.WriteLine("$key=$value")
+        $value = $null
+    }
+    exit 0
 }
 
 # Values already in settings.env are not asked again.
@@ -21,13 +43,11 @@ foreach ($line in Get-Content -LiteralPath $SettingsFile) {
     if ($line -match '^\s*([A-Z_]+)=(.*)$') { $current[$matches[1]] = $matches[2].Trim() }
 }
 
-foreach ($key in $keys) {
+foreach ($key in $Keys) {
     if ($current[$key]) { continue }
     while ($true) {
-        $first = Read-Host -AsSecureString -Prompt ("New " + $labels[$key] + " (hidden)")
-        $second = Read-Host -AsSecureString -Prompt 'Type it again'
-        $a = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($first))
-        $b = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($second))
+        $a = Read-Secret ('New ' + $labels[$key] + ' (hidden)')
+        $b = Read-Secret 'Type it again'
         if ($a.Length -lt 12) {
             [Console]::Error.WriteLine('Use at least 12 characters.')
             $a = $null; $b = $null

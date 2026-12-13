@@ -1,0 +1,1 @@
+# Apps for the Frappe v16 bench. One app per line; see README.md. Lines starting with # are ignored.

@@ -1,6 +1,6 @@
 @echo off
-rem 1-build.bat - builds the reference Frappe environment in a WSL 2 distro, then exports it to
-rem distro\ext4.vhdx so 2-restore.bat can bring it back on another machine.
+rem 1-build.bat - builds the reference Frappe environment in a WSL 2 distro, one bench per Frappe version
+rem in VERSIONS, then exports it to distro\ext4.vhdx so 2-restore.bat can bring it back on another machine.
 rem Run as Administrator. Settings come from config\settings.env. Logs go to logs\.
 setlocal EnableExtensions EnableDelayedExpansion
 set "ROOT=%~dp0"
@@ -10,7 +10,7 @@ set "EXITCODE=0"
 
 call "%ROOT%lib\common.bat" :load_settings || goto :fail
 call "%ROOT%lib\common.bat" :init_stamp || goto :fail
-echo Frappe portable build - distro %DISTRO_NAME% from Ubuntu %UBUNTU_VERSION%
+echo Frappe portable build - distro %DISTRO_NAME% from Ubuntu %UBUNTU_VERSION%, versions %VERSIONS%
 
 call :step checks
 call :L INFO Checking administrator rights and WSL 2
@@ -52,9 +52,15 @@ wsl.exe -d "%DISTRO_NAME%" -u root -- true >>"%LOG_FILE%" 2>&1 || goto :fail
 timeout /t 5 /nobreak >nul
 
 call :step install-frappe
-call :L INFO Running install.sh unattended. Generated passwords are printed once on this screen. They are not logged.
-wsl.exe -d "%DISTRO_NAME%" -u root -- bash "%INSIDE%" build "%WIN_ROOT%" || goto :fail
-call :L INFO install.sh and the custom apps finished
+for %%V in (%VERSIONS:,= %) do (
+    call :L INFO Building the %%V bench. install.sh runs unattended; generated passwords are printed once on this screen and are not logged.
+    wsl.exe -d "%DISTRO_NAME%" -u root -- bash "%INSIDE%" build "%WIN_ROOT%" %%V || goto :fail
+)
+call :L INFO install.sh and the app lists finished for every version
+
+call :step warn-git
+call :L INFO Checking the apps for changes that are not in git yet
+wsl.exe -d "%DISTRO_NAME%" -u root -- bash "%INSIDE%" git-warn "%WIN_ROOT%"
 
 call :step cleanup
 call :L INFO Stopping services, removing download caches

@@ -40,14 +40,18 @@ Read by `1-build.bat`, `2-restore.bat` and `3-start.bat`. Comment lines start wi
 | `DISTRO_NAME` | `Frappe-Dev` | name of the WSL distro that holds the bench |
 | `UBUNTU_WSL_NAME` | `Ubuntu-26.04` | image name for `wsl --install -d`. Check with `wsl --list --online`; not verified on a real machine yet |
 | `UBUNTU_VERSION` | `26.04` | informational |
-| `FRAPPE_BRANCH` | `version-16` | Frappe branch for the build |
-| `APPS` | `erpnext,hrms,crm` | official apps for the build |
-| `BENCH_NAME` | `frappe-bench` | bench directory under the Linux user's home |
-| `SITE_NAME` | `erp.localhost` | the site; opened at `http://<SITE_NAME>:8000` |
-| `LINUX_USER` | `frappe` | Linux user that owns the bench and becomes the distro's default user |
-| `CUSTOM_APPS` | `my_app` | names of folders in `windows\custom-apps\`, comma separated |
+| `LINUX_USER` | `frappe` | Linux user that owns the benches and becomes the distro's default user |
+| `VERSIONS` | `v15,v16` | Frappe versions built into the distro, comma separated. Each needs its own keys below |
+| `DEFAULT_VERSION` | `v16` | the version the menu suggests. Must be one of `VERSIONS` |
+| `FRAPPE_BRANCH_<V>` | `version-16` | Frappe branch for that version (`<V>` is `V16` or `V15`) |
+| `APPS_<V>` | `erpnext,hrms,crm` | built-in apps for that version, comma separated. Your own apps go in `windows\apps\<version>.txt` |
+| `BENCH_NAME_<V>` | `frappe-bench` | bench directory under the Linux user's home. Must differ per version |
+| `SITE_NAME_<V>` | `erp.localhost` | the site of that bench; the menu prints its address |
 | `DB_ROOT_PASSWORD` | empty | MariaDB root password for the restore. Empty means it is asked for at restore time |
 | `ADMIN_PASSWORD` | empty | site Administrator password for the restore. Empty means asked |
 | `LINUX_USER_PASSWORD` | empty | password of `LINUX_USER` for the restore. Empty means asked |
+
+The app lists are not settings: they are `windows\apps\v16.txt` and `windows\apps\v15.txt`, one app per line, and
+the menu edits them (see [Apps](../guides/custom-apps/)).
 
 Leave the three password keys empty. A filled-in value is kept in plain text in this file.

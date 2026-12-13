@@ -28,7 +28,10 @@ description: "Common problems with the Linux scripts, the notebook and the Windo
 | "Run 2-restore.bat first" from the menu | the distro is missing on this PC. Run `2-restore.bat` |
 | The site does not open at `http://<SITE_NAME>:8000` | check the bench window is still running (menu option 3), and that the site name matches the browser address |
 | Services do not start | the sudo rule may be missing. Run `2-restore.bat` again (it is safe to repeat) and check `logs\` |
-| Custom app not linked | the folder in `windows\custom-apps\` must be a git clone with an `origin` remote. Run option 6 after fixing it |
+| An app is not in the bench | open 6 Apps, 1 to see its state, then 6 Apps, 4 to sync. A line the menu refuses is reported with its text |
+| Commit fails with an identity message | set your name and email with option 7 of the main menu |
+| Pull or push asks for a password | private repository: the menu asks for a GitHub token when you pull or push; type it, or press Enter for public ones |
+| VS Code does not open | the `code` command is not on PATH: in VS Code run `Shell Command: Install 'code' command in PATH` |
 | Logs | every step has a log in `windows\logs\`. Passwords are never written there |
 
 ## Notebook

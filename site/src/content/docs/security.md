@@ -25,7 +25,8 @@ The repository ignores these in `.gitignore`:
 
 - `windows/distro/` (the exported `ext4.vhdx` and its checksum)
 - `windows/logs/` and `windows/backups/`
-- `windows/custom-apps/*` (except its README): your app code lives in its own git repository
+- Your app code: it lives in its own git repository and is cloned into the distro, never into this repository.
+  `windows/apps/*.txt` holds only URLs and branch names. A GitHub token is typed at sync time and is not stored
 - `site/node_modules/`, `site/dist/`, `site/.astro/`
 
 Also keep out of git: `DB_ROOT_PASSWORD` and other secrets in `settings.env` or `install.conf`, `.env` files,
