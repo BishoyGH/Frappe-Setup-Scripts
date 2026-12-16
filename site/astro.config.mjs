@@ -51,7 +51,6 @@ export default defineConfig({
 						{ label: 'ops.sh', slug: 'reference/ops-sh' },
 						{ label: 'bluegreen-upgrade.sh', slug: 'reference/bluegreen-upgrade-sh' },
 						{ label: 'remove-bench.sh', slug: 'reference/remove-bench-sh' },
-						{ label: 'notebook.sh', slug: 'reference/notebook-sh' },
 						{ label: 'Windows .bat files', slug: 'reference/windows-bat' },
 					],
 				},

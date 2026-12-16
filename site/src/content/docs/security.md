@@ -10,7 +10,6 @@ description: "Where the scripts save credentials, what must stay out of the repo
 | Generated passwords (install) | `~/.frappe-credentials/<bench>.txt` | folder mode 700, file mode 600, shown once on the screen |
 | Site database users | the site's own config | managed by Frappe |
 | Logs | `~/frappe-setup-logs/` (or `$FSS_LOG_DIR`) | readable only by you; passwords replaced by `****` |
-| Notebook tokens | `~/.git-credentials`, git's credential store | only for private repositories; never in a URL in a file |
 | Windows build passwords | distro `~/.frappe-credentials/` inside `distro\ext4.vhdx` | rotated by `2-restore.bat`; the old file is removed after rotation |
 | Windows restore passwords | nowhere on disk | typed at a hidden prompt, piped to the distro |
 | Backups | `~/frappe-backups/<bench>`, `windows\backups\` | contain site data and secrets: keep them private |

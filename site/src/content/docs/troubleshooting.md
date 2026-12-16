@@ -1,6 +1,6 @@
 ---
 title: "Troubleshooting"
-description: "Common problems with the Linux scripts, the notebook and the Windows environment, and what to do."
+description: "Common problems with the Linux scripts and the Windows environment, and what to do."
 ---
 
 ## Linux scripts
@@ -33,7 +33,3 @@ description: "Common problems with the Linux scripts, the notebook and the Windo
 | Pull or push asks for a password | private repository: the menu asks for a GitHub token when you pull or push; type it, or press Enter for public ones |
 | VS Code does not open | the `code` command is not on PATH: in VS Code run `Shell Command: Install 'code' command in PATH` |
 | Logs | every step has a log in `windows\logs\`. Passwords are never written there |
-
-## Notebook
-
-`./notebook.sh status` shows what runs. `./notebook.sh logs bench` shows the bench's last lines.
